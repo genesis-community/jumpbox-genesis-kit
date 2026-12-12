@@ -1,4 +1,4 @@
-package Genesis::Hook::Addon::Jumpbox::Users;
+package Genesis::Hook::Addon::Jumpbox::Users v3.1.0;
 our $VERSION = 'v3.0.0';
 
 use v5.20;

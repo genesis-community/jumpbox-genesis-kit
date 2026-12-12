@@ -1,4 +1,4 @@
-package Genesis::Hook::CloudConfig::Jumpbox v3.0.0;
+package Genesis::Hook::CloudConfig::Jumpbox v3.1.0;
 
 use v5.20;
 use warnings;

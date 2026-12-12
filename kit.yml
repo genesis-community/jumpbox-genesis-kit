@@ -1,6 +1,6 @@
 ---
 name:     jumpbox
-version: 3.0.0
+version: 3.1.0
 authors:  [ James Hunt <jhunt@starkandwayne.com>,
             Dennis Bell <dbell@starkandwayne.com> ]
 docs:     https://github.com/genesis-community/jumpbox-genesis-kit
