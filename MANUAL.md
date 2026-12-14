@@ -365,6 +365,22 @@ genesis my-env do users add /path/to/keys/directory/
 genesis my-env do users remove username
 ```
 
+### Adding Users Stored in Vault
+
+The addon can also add users that are kept in vault, so we don't have to name them on the command line. It reads them from the environment's users secret, which is `users` under the environment's secrets path, such as `secret/lab/mgmt/jumpbox/users` for an environment named `lab-mgmt`. That secret has one key per user, and each key holds the user's entries, one per line. An entry is either an SSH public key or a `github/<account>` or `gitlab/<account>` name, and the keys fetched for an account go to the vault username.
+
+```bash
+# Add every user stored in the environment's users secret
+genesis my-env do users add
+
+# Copy the users in the OCFP config into that secret, then add them
+genesis my-env do users init
+```
+
+On an environment with the `ocfp` feature, `users init` reads the users that the `ocfp` CLI stores at `jumpbox/users` under the environment's OCFP config path, such as `secret/config/<bloc>/mgmt/jumpbox/users`. It copies them into the environment's users secret, where they replace any earlier copies of the same users and leave the other users alone. Then it adds them to `ops/users.yml` the same way a bare `users add` does. Without the `ocfp` feature there is no OCFP config to read, so `users init` stops with an error.
+
+A bare `users add` stops with an error when vault holds no users. It skips an entry that is neither a key nor an account, and it reports the entry by its user and position without printing it. As with any change to `ops/users.yml`, the users reach the jumpbox at the next deploy.
+
 ### Key Source Options
 
 - **GitHub**: Default source, fetches from `https://github.com/username.keys`
@@ -486,6 +502,10 @@ For detailed STACKIT configuration, see the [STACKIT Configuration Guide](docs/i
   genesis my-env do users add gitlab/username
   genesis my-env do users add /path/to/key.pub
   genesis my-env do users add /path/to/keys/dir/
+
+  # Add the users stored in vault, or copy them from the OCFP config first
+  genesis my-env do users add
+  genesis my-env do users init
   
   # Remove users
   genesis my-env do users remove username
