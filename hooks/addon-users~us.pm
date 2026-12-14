@@ -162,6 +162,14 @@ sub perform {
         warning("User %s is not in %s", $username, $self->{config}{OUTPUT_FILE});
       }
     }
+
+    unless ($self->{removed}) {
+      info("\n=== Summary ===");
+      info("Action performed: remove");
+      info("Users removed: 0");
+      info("No users were removed, so %s is unchanged", $self->{config}{OUTPUT_FILE});
+      return $self->done();
+    }
   }
 
   return $self->write_users_file($action, $users);

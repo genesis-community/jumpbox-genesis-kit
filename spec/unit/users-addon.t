@@ -32,6 +32,7 @@
 #       lookup for literal keys, and init writes nothing when it will fail.
 #   (o) init makes each copied user's keys equal the config's keys, while
 #       a bare add and a named add only add keys.
+#   (p) a remove that changes nothing says so, and writes nothing.
 use strict;
 use warnings;
 use FindBin;
@@ -467,6 +468,23 @@ subtest '(o) init syncs the copied users, and add only adds' => sub {
 	ok($rc, 'init succeeds when one copied user has no usable key') or diag($log);
 	is_deeply(users_in($file)->{alice}, [], 'and removes that user\'s keys');
 	like($log, qr/Removed every key of alice/, 'and says so');
+};
+
+subtest '(p) a remove that changes nothing says so' => sub {
+	my ($env, $vault, $file) = fresh();
+	my ($rc, $log) = run_addon($env, 'remove', 'nobody');
+	ok($rc, 'removing a user from no file succeeds');
+	ok(!-e $file, 'and writes no file');
+	like($log, qr/unchanged/, 'and says the file is unchanged');
+	unlike($log, qr/Successfully updated|has been updated/, 'and does not claim an update');
+
+	mkdir(File::Basename::dirname($file));
+	my $text = "- name: carol\n  ssh_keys: [$key{carol}]\n";
+	mkfile_or_fail($file, $text);
+	($rc, $log) = run_addon($env, 'remove', 'nobody');
+	ok($rc, 'removing a user who is not in the file succeeds');
+	is(do { local (@ARGV, $/) = ($file); <> }, $text, 'and leaves the file as it was');
+	unlike($log, qr/Successfully updated|has been updated/, 'and does not claim an update');
 };
 
 done_testing;
