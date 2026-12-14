@@ -21,6 +21,10 @@
 #   (g) add with a .pub file still works.
 #   (h) remove takes the last user out of the file, reports a user who
 #       is not there, and needs a username.
+#   (i) ops/users.yml is a plain list, and merging the kit manifests with
+#       params.users_file puts its users in the job's users property.
+#   (j) a file in the older map shape is read, and rewritten as a list.
+#   (k) the addon says when params.users_file does not load ops/users.yml.
 use strict;
 use warnings;
 use FindBin;
@@ -51,7 +55,9 @@ package FakeKit {
 	sub id  { 'jumpbox/dev' }
 }
 package FakeEnv {
-	sub new              { my ($c, %a) = @_; bless({ocfp => 1, %a}, $c) }
+	sub new              { my ($c, %a) = @_; bless({ocfp => 1, params => {users_file => 'ops/users.yml'}, features => [], %a}, $c) }
+	sub lookup           { my ($s, $k) = @_; $k =~ s/^params\.// ? $s->{params}{$k} : undef }
+	sub features         { @{$_[0]{features}} }
 	sub name             { 'lab-jumpbox' }
 	sub vault            { $_[0]{vault} }
 	sub top              { $_[0]{top} }
@@ -61,7 +67,8 @@ package FakeEnv {
 }
 package main;
 
-use Genesis qw(load_yaml_file mkfile_or_fail);
+use Genesis qw(load_yaml_file mkfile_or_fail run save_to_json_file);
+use JSON::PP;
 require "$FindBin::Bin/../../hooks/addon-users~us.pm";
 
 my $CONFIG = '/secret/config/lab/mgmt/jumpbox/users';
@@ -102,11 +109,29 @@ sub run_addon {
 	return ($rc, $log);
 }
 
-sub users_in {
+# loaded - the file as params.users_file loads it: spruce's (( load )) operator
+sub loaded {
 	my ($file) = @_;
 	return undef unless -f $file;
-	my $data = load_yaml_file($file);
-	return {map { $_->{name} => [grep { $_ ne '(( append ))' } @{$_->{ssh_keys}}] } @{$data->{users} || []}};
+	my $dir = tempdir(CLEANUP => 1);
+	save_to_json_file({meta => {path => $file}, users => '(( load meta.path ))'}, "$dir/w.json");
+	my (undef, $rc) = run({stderr => 0}, 'spruce merge --prune meta "$1" > "$2"', "$dir/w.json", "$dir/out.yml");
+	die "spruce could not load $file\n" if $rc;
+	return load_yaml_file("$dir/out.yml")->{users};
+}
+
+sub users_in {
+	my ($file) = @_;
+	my $list = loaded($file);
+	return undef unless defined($list);
+	die "$file does not hold a list\n" unless ref($list) eq 'ARRAY';
+	return {map { $_->{name} => [grep { $_ ne '(( append ))' } @{$_->{ssh_keys}}] } @$list};
+}
+
+sub entry_for {
+	my ($file, $name) = @_;
+	my ($user) = grep { $_->{name} eq $name } @{loaded($file)};
+	return $user;
 }
 
 subtest '(a) init copies the OCFP config users and writes ops/users.yml' => sub {
@@ -157,8 +182,7 @@ subtest '(d) add with no usernames writes the vault users' => sub {
 		bob   => [$key{bob}],
 		carol => [$key{carol}],
 	}, 'the vault users are added beside the users already there');
-	my ($carol) = grep { $_->{name} eq 'carol' } @{load_yaml_file($file)->{users}};
-	is($carol->{shell}, '/bin/zsh', 'an existing shell is kept');
+	is(entry_for($file, 'carol')->{shell}, '/bin/zsh', 'an existing shell is kept');
 };
 
 subtest '(e) add with no usernames refuses when vault holds no users' => sub {
@@ -217,6 +241,64 @@ subtest '(h) remove' => sub {
 
 	($rc, $log) = run_addon($env, 'remove');
 	ok(!$rc, 'remove with no usernames fails');
+};
+
+subtest '(i) the kit manifests load ops/users.yml into the job users' => sub {
+	my ($env, $vault, $file) = fresh();
+	$vault->{store}{$ENVSEC} = {alice => $key{alice}, bob => 'github/bob-gh'};
+	my ($rc, $log) = run_addon($env, 'add');
+	ok($rc, 'add succeeds') or diag($log);
+	is(ref(loaded($file)), 'ARRAY', 'ops/users.yml holds a plain list');
+	unlike(scalar(do { local (@ARGV, $/) = ($file); <> }), qr/\(\(/, 'and no spruce operator');
+
+	(my $root = $file) =~ s{/ops/users\.yml$}{};
+	my $kit = "$FindBin::Bin/../..";
+	my $dir = tempdir(CLEANUP => 1);
+	mkfile_or_fail("$dir/cloud.yml", "networks:\n- name: jumpbox\n  subnets:\n  - range: 10.0.0.0/24\n    static: [10.0.0.10]\n");
+	mkfile_or_fail("$dir/env.yml", "params:\n  hostname: lab\n  users_file: ops/users.yml\n");
+	local $ENV{GENESIS_ROOT} = $root;
+	my ($out, $mrc) = run({stderr => 0},
+		'spruce merge --prune meta --prune networks "$1" "$2" "$3" "$4" > "$5"',
+		"$dir/cloud.yml", "$kit/manifests/jumpbox.yml", "$kit/manifests/users.yml", "$dir/env.yml", "$dir/manifest.yml");
+	is($mrc, 0, 'the kit manifests merge') or diag($out);
+	my $manifest = load_yaml_file("$dir/manifest.yml");
+	my ($ig) = grep { $_->{name} eq 'jumpbox' } @{$manifest->{instance_groups}};
+	my ($job) = grep { $_->{name} eq 'jumpbox' } @{$ig->{jobs}};
+	is_deeply($job->{properties}{jumpbox}{users}, [
+		{name => 'alice', shell => '/bin/bash', ssh_keys => [$key{alice}]},
+		{name => 'bob',   shell => '/bin/bash', ssh_keys => [$key{bob}]},
+	], 'the job users property is the list of users, with their keys');
+};
+
+subtest '(j) a file in the older map shape is rewritten as a list' => sub {
+	my ($env, $vault, $file) = fresh();
+	mkdir(File::Basename::dirname($file));
+	mkfile_or_fail($file, "users:\n- name: carol\n  shell: /bin/zsh\n  ssh_keys:\n  - (( append ))\n  - $key{carol}\n");
+	$vault->{store}{$ENVSEC} = {alice => $key{alice}};
+	my ($rc, $log) = run_addon($env, 'add');
+	ok($rc, 'add succeeds') or diag($log);
+	is(ref(loaded($file)), 'ARRAY', 'the file is now a plain list');
+	is_deeply(users_in($file), {alice => [$key{alice}], carol => [$key{carol}]}, 'with the users from both');
+};
+
+subtest '(k) the addon says when params.users_file does not load ops/users.yml' => sub {
+	my ($env, $vault) = fresh(params => {});
+	$vault->{store}{$ENVSEC} = {alice => $key{alice}};
+	my ($rc, $log) = run_addon($env, 'add');
+	ok($rc, 'add succeeds') or diag($log);
+	my @said = ($log =~ /users_file: ops\/users\.yml/g);
+	is(scalar(@said), 1, 'and says once to set params.users_file');
+
+	($env, $vault) = fresh();
+	$vault->{store}{$ENVSEC} = {alice => $key{alice}};
+	($rc, $log) = run_addon($env, 'add');
+	unlike($log, qr/does not set params\.users_file|kit\.features/, 'and says nothing when it is set');
+
+	($env, $vault) = fresh(params => {users_file => 'other.yml'}, features => ['users']);
+	$vault->{store}{$ENVSEC} = {alice => $key{alice}};
+	($rc, $log) = run_addon($env, 'add');
+	like($log, qr/users_file to other\.yml/, 'it names a users_file that loads another file');
+	like($log, qr/users feature/, 'and a users feature that would merge the list as a manifest');
 };
 
 done_testing;

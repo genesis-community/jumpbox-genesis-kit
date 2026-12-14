@@ -16,10 +16,13 @@ use Service::Github;
 
 use Genesis qw/
 	run bail info error warning
-	load_yaml_file save_to_yaml_file
+	load_yaml_file save_to_yaml_file save_to_json_file
 	mkfile_or_fail mkdir_or_fail slurp
 /;
 use File::Basename;
+use File::Spec;
+use File::Temp;
+use JSON::PP;
 
 sub init {
   my $class = shift;
@@ -198,9 +201,39 @@ sub write_users_file {
   }
 
   info("Successfully updated users ops file: %s", $self->{config}{OUTPUT_FILE});
+  $self->users_file_hint;
 
 	return $self->done();
 }
+
+# users_file_hint - say how ops/users.yml reaches the deployment, when it does not yet {{{
+sub users_file_hint {
+  my ($self) = @_;
+  my $name = $self->env->name;
+
+  my $set = eval { $self->env->lookup('params.users_file') };
+  if (!defined($set) || $set eq '') {
+    warning(
+      "%s does not set params.users_file, so the deployment does not load %s.  ".
+      "Add `users_file: ops/users.yml` under params in %s.yml to deploy these users.",
+      $name, $self->{config}{OUTPUT_FILE}, $name
+    );
+  } elsif ($set =~ s{^(?:\./)+}{}r ne 'ops/users.yml') {
+    warning(
+      "%s sets params.users_file to %s, so the deployment loads that file and not %s.",
+      $name, $set, $self->{config}{OUTPUT_FILE}
+    );
+  }
+
+  my @features = eval { $self->env->features };
+  warning(
+    "%s lists a users feature, which merges ops/users.yml as a whole manifest and fails on its list of users.  ".
+    "Remove users from kit.features and set params.users_file instead.",
+    $name
+  ) if grep { $_ eq 'users' } @features;
+}
+
+# }}}
 
 # }}}
 # Core processing functions
@@ -358,23 +391,40 @@ sub process_user_keys {
 }
 
 # YAML handling functions
+#
+# ops/users.yml is what params.users_file loads into params.users, so it
+# holds a plain list of users.  It is read through the same (( load ))
+# operator the deployment uses, which also accepts the older map with a
+# top-level users key; the next write converts that to a list.
+sub read_users_file {
+  my ($self, $file) = @_;
+  return [] unless -f $file;
+
+  my $dir = File::Temp::tempdir(CLEANUP => 1);
+  save_to_json_file(
+    {meta => {path => File::Spec->rel2abs($file)}, users => '(( load meta.path ))'},
+    "$dir/wrapper.json"
+  );
+  my (undef, $rc) = run({ stderr => 0 }, 'spruce merge --prune meta "$1" > "$2"', "$dir/wrapper.json", "$dir/users.yml");
+  my $data = $rc ? undef : load_yaml_file("$dir/users.yml");
+  bail("Could not read %s as YAML", $file) unless ref($data) eq 'HASH';
+
+  my $list = $data->{users};
+  $list = $list->{users} if ref($list) eq 'HASH';
+  $list = [] unless defined($list);
+  bail("%s must hold a list of users", $file) unless ref($list) eq 'ARRAY';
+  return [grep { ref($_) eq 'HASH' && defined($_->{name}) } @$list];
+}
+
 sub parse_yaml {
   my ($self, $file) = @_;
   my %users;  # Hash to store user data
 
-  return \%users unless -f $file;
-
-  # Use Genesis load_yaml_file instead of manual parsing
-  my $yaml_data = load_yaml_file($file);
-
-  # Convert YAML array format to hash format
-  if ($yaml_data && $yaml_data->{users}) {
-    foreach my $user (@{$yaml_data->{users}}) {
-      $users{$user->{name}} = {
-        shell => $user->{shell} || '/bin/bash',
-        ssh_keys => [grep { $_ ne '(( append ))' } @{$user->{ssh_keys} || []}]
-      };
-    }
+  foreach my $user (@{$self->read_users_file($file)}) {
+    $users{$user->{name}} = {
+      shell => $user->{shell} || '/bin/bash',
+      ssh_keys => [grep { $_ ne '(( append ))' } @{$user->{ssh_keys} || []}]
+    };
   }
 
   return \%users;
@@ -383,21 +433,35 @@ sub parse_yaml {
 sub write_yaml {
   my ($self, $file, $users_ref) = @_;
 
-  # Convert hash format to YAML array format
+  # Convert hash format to a list of users
   my @users_array;
   foreach my $username (sort keys %$users_ref) {
     my $user = $users_ref->{$username};
     push @users_array, {
       name => $username,
       shell => $user->{shell},
-      ssh_keys => ['(( append ))', @{$user->{ssh_keys}}]
+      ssh_keys => [@{$user->{ssh_keys}}]
     };
   }
 
-  my $data = { users => \@users_array };
-
-  # Use Genesis save_to_yaml_file
-  save_to_yaml_file($data, $file);
+  # spruce writes the list under a users key at the left margin, so the
+  # file is that output without its first line.  Reading the result back
+  # proves it holds exactly the list before it replaces the old file.
+  my $tmp = "$file.new";
+  my $text = '[]'."\n";
+  if (@users_array) {
+    save_to_yaml_file({users => \@users_array}, $tmp);
+    $text = slurp($tmp);
+    bail("Could not write %s: unexpected YAML layout", $file)
+      unless $text =~ s/\A(?:---[ \t]*\n)?users:[ \t]*\n(?=-)//;
+  }
+  mkfile_or_fail($tmp, 0644, $text);
+  my $json = JSON::PP->new->canonical;
+  unless ($json->encode($self->read_users_file($tmp)) eq $json->encode(\@users_array)) {
+    unlink($tmp);
+    bail("Could not write %s: the written list did not read back unchanged", $file);
+  }
+  rename($tmp, $file) or bail("Could not replace %s: %s", $file, $!);
 }
 
 # Network connectivity and rate limiting handled by Service::Github via Genesis curl()
