@@ -26,6 +26,8 @@
 #   (j) a file in the older map shape is read, and rewritten as a list.
 #   (k) the addon says when params.users_file does not load ops/users.yml.
 #   (l) a rewrite keeps every field of the users already in the file.
+#   (m) a key that could break the release's shell quoting is refused from
+#       every source, and reported by user and position without its text.
 use strict;
 use warnings;
 use FindBin;
@@ -320,6 +322,56 @@ subtest '(l) a rewrite keeps every field of the users already in the file' => su
 		is_deeply($carol->{extra}, [1, 'two'], "$how->[0] keeps a field it does not know");
 		is($carol->{shell}, '/bin/zsh', "$how->[0] keeps the shell");
 	}
+};
+
+subtest '(m) keys that could break shell quoting are refused from every source' => sub {
+	my $good = "ssh-ed25519 AAAAC3NzaFAKEGOOD ok\@example";
+	my @bad = (
+		"ssh-ed25519 AAAAC3NzaFAKEBAD1 bob's laptop",
+		"ssh-ed25519 AAAAC3NzaFAKEBAD2 x`id`",
+		"ssh-ed25519 AAAAC3NzaFAKEBAD3 \$(id)",
+		"ssh-ed25519 AAAAC3NzaFAKEBAD4 a\\b",
+		"ssh-ed25519 AAAAC3NzaFAKEBAD5 \"q\"",
+		"ssh-ed25519 AAAAC3NzaFAKEBAD6 a;b",
+		"ssh-ed25519 AAAAC3NzaFAKEBAD7 a|b",
+		"ssh-ed25519 AAAAC3NzaFAKEBAD8 a&b",
+		"ssh-ed25519 AAAAC3NzaFAKEBAD9 <a>",
+		"ssh-ed25519 AAAAC3NzaFAKEBADA a\tb",
+		"ssh-ed25519 AAAAC3NzaFAKEBADB a\x07b",
+		"ssh-ed25519 AAAAC3Nza!FAKEBADC",
+		"ssh-ed25519",
+		"accepts AAAAC3NzaFAKEBADD",
+		"ssh-foo AAAAC3NzaFAKEBADE",
+	);
+
+	my ($env, $vault, $file) = fresh();
+	$vault->{store}{$ENVSEC} = {alice => join("\n", $good, @bad)};
+	my ($rc, $log) = run_addon($env, 'add');
+	$log =~ s/\s+/ /g;
+	ok($rc, 'a bare add succeeds') or diag($log);
+	is_deeply(users_in($file), {alice => [$good]}, 'only the safe vault key is written');
+	like($log, qr/entry @{[$_ + 2]} for vault user alice/, "vault entry @{[$_ + 2]} is reported") for 0 .. $#bad;
+	unlike($log, qr/FAKEBAD/, 'no refused key is printed');
+
+	($env, $vault, $file) = fresh();
+	my $dir = tempdir(CLEANUP => 1);
+	mkfile_or_fail("$dir/erin.pub", "$good\r\n$bad[0]\n\n$bad[2]\n");
+	($rc, $log) = run_addon($env, 'add', "$dir/erin.pub");
+	$log =~ s/\s+/ /g;
+	ok($rc, 'adding a .pub file succeeds') or diag($log);
+	is_deeply(users_in($file), {erin => [$good]}, 'only the safe file key is written');
+	like($log, qr/line 2 of \S+erin\.pub for user erin/, 'the refused line is reported');
+	like($log, qr/line 4 of \S+erin\.pub for user erin/, 'by its line number');
+	unlike($log, qr/FAKEBAD/, 'no refused key is printed');
+
+	($env, $vault, $file) = fresh();
+	local $remote{'github.com/frank-gh'} = [$bad[6], $good];
+	($rc, $log) = run_addon($env, 'add', 'frank-gh');
+	$log =~ s/\s+/ /g;
+	ok($rc, 'adding a GitHub account succeeds') or diag($log);
+	is_deeply(users_in($file), {'frank-gh' => [$good]}, 'only the safe fetched key is written');
+	like($log, qr/key 1 fetched for frank-gh from github/, 'the refused fetched key is reported');
+	unlike($log, qr/FAKEBAD/, 'no refused key is printed');
 };
 
 done_testing;

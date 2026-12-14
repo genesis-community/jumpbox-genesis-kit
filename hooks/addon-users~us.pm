@@ -45,7 +45,12 @@ sub init {
     },
     DEFAULT_SOURCE  => 'github',        # Default source if none specified
     PUB_KEY_PATTERN => qr/^(.+)\.pub$/, # Pattern to match username from filename
-    SSH_KEY_PATTERN => qr/^(ssh-rsa|ssh-dss|ssh-ed25519|ecdsa-sha2-nistp256|ecdsa-sha2-nistp384|ecdsa-sha2-nistp521)\s+[A-Za-z0-9+\/]+[=]{0,3}(\s+.+)?$/,
+    # Public key types the addon accepts
+    KEY_TYPES       => [qw(
+      ssh-rsa ssh-dss ssh-ed25519
+      ecdsa-sha2-nistp256 ecdsa-sha2-nistp384 ecdsa-sha2-nistp521
+      sk-ssh-ed25519@openssh.com sk-ecdsa-sha2-nistp256@openssh.com
+    )],
   };
 
   # Initialize counters for summary
@@ -278,13 +283,10 @@ sub process_pubkey_file {
   # Read and validate key content (Genesis handles UTF-8)
   my $content = slurp($filepath);
 
-  my @valid_keys;
-  foreach my $key (split /\n/, $content) {
-    next unless $key =~ /\S/;
-    if ($key =~ $self->{config}{SSH_KEY_PATTERN}) {
-      push @valid_keys, $key;
-    }
-  }
+  my @valid_keys = $self->accept_keys(
+    [split /\n/, $content],
+    sub { sprintf("line %d of %s for user %s", $_[0], $filepath, $username) }
+  );
 
   if (@valid_keys) {
     return {
@@ -349,6 +351,11 @@ sub process_remote_user {
     };
   }
 
+  $keys = [$self->accept_keys(
+    $keys,
+    sub { sprintf("key %d fetched for %s from %s", $_[0], $username, $source) }
+  )];
+
   if (@$keys) {
     return {
       success => 1,
@@ -367,6 +374,48 @@ sub process_remote_user {
   }
 }
 
+# Public key checks
+#
+# The release writes each key inside single quotes in a bash script that
+# runs as root, so a key is accepted only in the form
+# `<type> <base64> [comment]`, with a known type, and with none of the
+# characters that could end the quoting, the line, or the command.
+sub looks_like_key {
+  my ($self, $text) = @_;
+  my ($type) = ($text // '') =~ /^\s*(\S+)/;
+  return defined($type) && scalar(grep { $_ eq $type } @{$self->{config}{KEY_TYPES}});
+}
+
+sub key_problem {
+  my ($self, $key) = @_;
+  return "it holds a quote, backtick, dollar sign, backslash, semicolon, pipe, ampersand, angle bracket, ".
+         "or a control or non-ASCII character, which a public key may not contain"
+    if $key =~ /['`\$\\";|&<>]|[^\x20-\x7e]/;
+  my $types = join('|', map { quotemeta } @{$self->{config}{KEY_TYPES}});
+  return "it is not a public key in the form <type> <base64> [comment] with a known key type"
+    unless $key =~ m{^(?:$types) +[A-Za-z0-9+/]+={0,3}(?: +\S.*)?$};
+  return undef;
+}
+
+# accept_keys - the keys that pass key_problem, reporting each refusal by position {{{
+sub accept_keys {
+  my ($self, $candidates, $describe) = @_;
+  my @keys;
+  my $n = 0;
+  foreach my $candidate (@$candidates) {
+    $n++;
+    (my $key = $candidate // '') =~ s/^\s+|\s+$//g;
+    next unless length($key);
+    if (my $why = $self->key_problem($key)) {
+      warning("Refused %s: %s", $describe->($n), $why);
+      next;
+    }
+    push @keys, $key;
+  }
+  return @keys;
+}
+
+# }}}
 # User key processing
 sub process_user_keys {
   my ($self, $users_ref, $username, $new_keys) = @_;
@@ -585,8 +634,8 @@ sub add_from_vault {
     my $n = 0;
     foreach my $entry (@{$vault_users->{$name}}) {
       $n++;
-      if ($entry =~ $self->{config}{SSH_KEY_PATTERN}) {
-        push @keys, $entry;
+      if ($self->looks_like_key($entry)) {
+        push @keys, $self->accept_keys([$entry], sub { sprintf("entry %d for vault user %s", $n, $name) });
       } elsif ($entry =~ m{^(github|gitlab)/(\S+)$}) {
         # Keys fetched for an account belong to the vault username
         my $result = eval { $self->process_remote_user("$1/$2") };
