@@ -420,11 +420,14 @@ sub parse_yaml {
   my ($self, $file) = @_;
   my %users;  # Hash to store user data
 
+  # Every field is kept, so a rewrite never drops sudo, env, password, or
+  # any other setting the addon does not manage.
   foreach my $user (@{$self->read_users_file($file)}) {
-    $users{$user->{name}} = {
-      shell => $user->{shell} || '/bin/bash',
-      ssh_keys => [grep { $_ ne '(( append ))' } @{$user->{ssh_keys} || []}]
-    };
+    my %fields = %$user;
+    delete $fields{name};
+    $fields{shell} ||= '/bin/bash';
+    $fields{ssh_keys} = [grep { $_ ne '(( append ))' } @{$user->{ssh_keys} || []}];
+    $users{$user->{name}} = \%fields;
   }
 
   return \%users;
@@ -438,8 +441,8 @@ sub write_yaml {
   foreach my $username (sort keys %$users_ref) {
     my $user = $users_ref->{$username};
     push @users_array, {
+      %$user,
       name => $username,
-      shell => $user->{shell},
       ssh_keys => [@{$user->{ssh_keys}}]
     };
   }

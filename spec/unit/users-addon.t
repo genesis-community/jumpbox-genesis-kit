@@ -25,6 +25,7 @@
 #       params.users_file puts its users in the job's users property.
 #   (j) a file in the older map shape is read, and rewritten as a list.
 #   (k) the addon says when params.users_file does not load ops/users.yml.
+#   (l) a rewrite keeps every field of the users already in the file.
 use strict;
 use warnings;
 use FindBin;
@@ -299,6 +300,26 @@ subtest '(k) the addon says when params.users_file does not load ops/users.yml' 
 	($rc, $log) = run_addon($env, 'add');
 	like($log, qr/users_file to other\.yml/, 'it names a users_file that loads another file');
 	like($log, qr/users feature/, 'and a users feature that would merge the list as a manifest');
+};
+
+subtest '(l) a rewrite keeps every field of the users already in the file' => sub {
+	for my $how (['add'], ['init'], ['remove', 'nobody-else']) {
+		my ($env, $vault, $file) = fresh();
+		mkdir(File::Basename::dirname($file));
+		mkfile_or_fail($file, join("\n",
+			"- name: carol", "  shell: /bin/zsh", "  sudo: false", "  password: '!'",
+			"  env: {EDITOR: vi}", "  extra: [1, two]", "  ssh_keys:", "  - $key{carol}",
+			"- name: nobody-else", "  ssh_keys: [$key{dave}]", ""));
+		$vault->{store}{$CONFIG} = $vault->{store}{$ENVSEC} = {carol => $key{alice}};
+		my ($rc, $log) = run_addon($env, @$how);
+		ok($rc, "$how->[0] succeeds") or diag($log);
+		my $carol = entry_for($file, 'carol');
+		ok(JSON::PP::is_bool($carol->{sudo}) && !$carol->{sudo}, "$how->[0] keeps sudo: false");
+		is($carol->{password}, '!', "$how->[0] keeps the password");
+		is_deeply($carol->{env}, {EDITOR => 'vi'}, "$how->[0] keeps env");
+		is_deeply($carol->{extra}, [1, 'two'], "$how->[0] keeps a field it does not know");
+		is($carol->{shell}, '/bin/zsh', "$how->[0] keeps the shell");
+	}
 };
 
 done_testing;
