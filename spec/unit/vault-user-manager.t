@@ -1,16 +1,25 @@
 #!/usr/bin/env perl
 # Unit tests for hooks/lib/VaultUserManager.pm.
 #
-# The users addon keeps each user's teams and SSH keys in the vault as JSON
-# strings, and a manifest of every user as one more.  The module encodes and
-# decodes them with JSON::PP, which ships with Perl, so the addon loads on a
-# machine that has no CPAN modules.
+# The users addon reads jumpbox users from two vault secrets.  The OCFP
+# config secret, <ocfp_config_base>/jumpbox/users, is written by the ocfp
+# CLI.  The environment secret, <secrets_base>users, is the addon's own
+# copy.  Both hold one key per user, whose value is that user's entries
+# joined with newlines.  Each entry is an SSH public key or a github/ or
+# gitlab/ account.
+#
+# The fake vault and environment below follow the real Service::Vault and
+# Genesis::Env calls in Genesis 3.2: get(path) answers an empty hash for a
+# path with nothing stored, set_path(path, data) adds and replaces keys and
+# keeps the others, and secrets_base ends in a slash.
 #
 # Required cases:
-#   (a) the module loads.
-#   (b) a saved user is stored as JSON strings and reads back unchanged.
-#   (c) the manifest lists every saved user, with its keys in a stable order.
-#   (d) a manifest or user whose JSON cannot be decoded yields no data.
+#   (a) the module loads, and needs an environment.
+#   (b) the environment path has no doubled slash.
+#   (c) a path with nothing stored yields no users.
+#   (d) saved users read back, and a save keeps the users it does not name.
+#   (e) the OCFP config users are read from the secret the ocfp CLI writes.
+#   (f) an environment without the ocfp feature has no config users.
 use strict;
 use warnings;
 use FindBin;
@@ -21,67 +30,76 @@ BEGIN { $lib = $ENV{GENESIS_LIB} ? $ENV{GENESIS_LIB} : $ENV{HOME}.'/.genesis/lib
 use lib $lib;
 use lib "$FindBin::Bin/../../hooks/lib";
 
-# An in-memory vault, with the three calls the module makes.
 package FakeVault {
-	sub new         { bless({store => {}}, shift) }
-	sub get_path    { my ($s, $p) = @_; die "missing\n" unless exists $s->{store}{$p}; $s->{store}{$p} }
-	sub set_path    { my ($s, $p, $d) = @_; $s->{store}{$p} = $d; 1 }
-	sub delete_path { my ($s, $p) = @_; delete $s->{store}{$p}; 1 }
+	sub new { bless({store => {}, calls => []}, shift) }
+	sub get {
+		my ($s, $p) = @_;
+		push @{$s->{calls}}, $p;
+		return {%{$s->{store}{$p} || {}}};
+	}
+	sub set_path {
+		my ($s, $p, $d) = @_;
+		push @{$s->{calls}}, $p;
+		die "set_path given a non-string value\n" if grep { ref } values %$d;
+		$s->{store}{$p}{$_} = $d->{$_} for keys %$d;
+		return $d;
+	}
 }
 package FakeEnv {
-	sub new          { bless({vault => $_[1]}, $_[0]) }
-	sub vault        { $_[0]{vault} }
-	sub secrets_base { 'secret/lab/jumpbox' }
-}
-package Genesis::Hook::Addon::Fake {
-	sub new { bless({env => $_[1]}, $_[0]) }
-	sub env { $_[0]{env} }
+	sub new              { my ($c, %a) = @_; bless({ocfp => 1, %a}, $c) }
+	sub vault            { $_[0]{vault} }
+	sub secrets_base     { '/secret/lab/jumpbox/' }
+	sub is_ocfp          { $_[0]{ocfp} }
+	sub ocfp_config_base { die "ocfp_config_base on an env without ocfp\n" unless $_[0]{ocfp}; '/secret/config/lab/mgmt' }
 }
 package main;
 
-subtest '(a) the module loads' => sub {
+my $alice_keys = "ssh-ed25519 AAAAC3NzaFAKEKEYONE alice\@example\nssh-ed25519 AAAAC3NzaFAKEKEYTWO alice\@laptop";
+
+subtest '(a) the module loads, and needs an environment' => sub {
 	ok(eval { require VaultUserManager; 1 }, 'VaultUserManager loads') or diag($@);
+	ok(!eval { VaultUserManager->new(); 1 }, 'new without an environment dies');
 };
 
 my $vault = FakeVault->new;
-my $manager = VaultUserManager->new(addon => Genesis::Hook::Addon::Fake->new(FakeEnv->new($vault)));
-{
-	# The module lists vault paths with `safe paths`; answer from the fake.
-	no warnings qw(redefine once);
-	*VaultUserManager::list = sub { [sort keys %{$vault->{store}}] };
-}
+my $manager = VaultUserManager->new(env => FakeEnv->new(vault => $vault));
 
-my $alice = {
-	name     => 'alice',
-	shell    => '/bin/zsh',
-	teams    => ['ops', 'dev'],
-	ssh_keys => ['ssh-ed25519 AAAAexample alice@example'],
+subtest '(b) the environment path has no doubled slash' => sub {
+	is($manager->env_path, '/secret/lab/jumpbox/users', 'the users secret sits under secrets_base');
 };
 
-subtest '(b) a saved user round-trips' => sub {
-	ok($manager->save_user($alice), 'saved');
-	my $stored = $vault->{store}{'secret/lab/jumpbox/users/alice/metadata'};
-	is($stored->{teams}, '["ops","dev"]', 'teams are stored as a JSON string');
-	is_deeply($manager->get_user('alice'), $alice, 'reads back unchanged');
-	is($manager->get_user('nobody'), undef, 'an unknown user is undef');
+subtest '(c) a path with nothing stored yields no users' => sub {
+	is_deeply($manager->env_users, {}, 'no users');
 };
 
-subtest '(c) the manifest lists every user' => sub {
-	ok($manager->save_user({name => 'bob'}), 'saved a second user');
-	my $manifest = $vault->{store}{'secret/lab/jumpbox/users/manifest'}{users};
-	like($manifest, qr/^\[\{"name":"alice","shell":"\/bin\/zsh","ssh_keys":/, 'keys are in a stable order');
-	is_deeply(
-		[map { $_->{name} } @{$manager->get_all_users}], ['alice', 'bob'],
-		'both users are listed'
-	);
-	is($manager->get_user('bob')->{shell}, '/bin/bash', 'the shell defaults to bash');
+subtest '(d) saved users read back' => sub {
+	is($manager->save_env_users({alice => [split /\n/, $alice_keys], bob => ['github/bob-gh']}), 2, 'saved two users');
+	is_deeply($vault->{store}{'/secret/lab/jumpbox/users'},
+		{alice => $alice_keys, bob => 'github/bob-gh'},
+		'one key per user, with entries joined by newlines');
+	$manager->save_env_users({carol => ['gitlab/carol']});
+	is_deeply([sort keys %{$manager->env_users}], [qw(alice bob carol)], 'a later save keeps the other users');
+	is_deeply($manager->env_users->{alice}, [split /\n/, $alice_keys], 'entries read back as a list');
+	ok(!grep({ m{//} } @{$vault->{calls}}), 'no vault call used a doubled slash');
 };
 
-subtest '(d) JSON that cannot be decoded' => sub {
-	$vault->{store}{'secret/lab/jumpbox/users/manifest'} = {users => 'not json'};
-	is_deeply($manager->get_all_users, [], 'a bad manifest lists no users');
-	$vault->{store}{'secret/lab/jumpbox/users/carol/metadata'} = {teams => '{broken'};
-	is_deeply($manager->get_user('carol')->{teams}, [], 'bad teams become none');
+subtest '(e) the OCFP config users' => sub {
+	is($manager->config_path, '/secret/config/lab/mgmt/jumpbox/users', 'the path the ocfp CLI writes');
+	$vault->{store}{'/secret/config/lab/mgmt/jumpbox/users'} = {
+		alice => "$alice_keys\n",
+		dave  => "  github/dave-gh  \n\n",
+		erin  => '',
+	};
+	is_deeply($manager->config_users, {
+		alice => [split /\n/, $alice_keys],
+		dave  => ['github/dave-gh'],
+	}, 'entries are trimmed, and a user with none is left out');
+};
+
+subtest '(f) an environment without the ocfp feature' => sub {
+	my $plain = VaultUserManager->new(env => FakeEnv->new(vault => $vault, ocfp => 0));
+	is($plain->config_path, undef, 'has no config path');
+	is_deeply($plain->config_users, {}, 'and no config users');
 };
 
 done_testing;
