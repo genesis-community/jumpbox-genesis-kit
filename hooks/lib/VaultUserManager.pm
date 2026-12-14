@@ -4,7 +4,7 @@ use v5.20;
 use warnings;
 
 use Genesis qw(run load_yaml_file bail);
-use JSON;
+use JSON::PP;
 
 our $VERSION = '2.0';
 
@@ -177,7 +177,7 @@ sub get_all_users {
 	if (!ref($users_data)) {
 		# Try to decode JSON if it's a string
 		eval {
-			$users_data = JSON->new->decode($users_data);
+			$users_data = JSON::PP->new->decode($users_data);
 		};
 		return [] if $@;
 	}
@@ -202,7 +202,7 @@ sub get_user {
 			$ssh_keys = $keys_data->{keys};
 		} else {
 			eval {
-				$ssh_keys = JSON->new->decode($keys_data->{keys});
+				$ssh_keys = JSON::PP->new->decode($keys_data->{keys});
 			};
 		}
 	}
@@ -214,7 +214,7 @@ sub get_user {
 			$teams = $metadata->{teams};
 		} else {
 			eval {
-				$teams = JSON->new->decode($metadata->{teams});
+				$teams = JSON::PP->new->decode($metadata->{teams});
 			};
 		}
 	}
@@ -237,14 +237,14 @@ sub save_user {
 	# Save metadata
 	my $metadata = {
 		shell => $user->{shell} || '/bin/bash',
-		teams => JSON->new->encode($user->{teams} || []),
+		teams => JSON::PP->new->encode($user->{teams} || []),
 	};
 
 	return 0 unless $self->write("$username/metadata", $metadata);
 
 	# Save SSH keys
 	my $keys_data = {
-		keys => JSON->new->encode($user->{ssh_keys} || []),
+		keys => JSON::PP->new->encode($user->{ssh_keys} || []),
 	};
 
 	return 0 unless $self->write("$username/ssh_keys", $keys_data);
@@ -288,7 +288,7 @@ sub _update_manifest {
 
 	# Save updated manifest
 	$self->write('manifest', {
-		users => JSON->new->canonical->encode(\@users),
+		users => JSON::PP->new->canonical->encode(\@users),
 		updated => time(),
 	});
 }
