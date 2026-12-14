@@ -42,6 +42,7 @@ sub init {
     },
     DEFAULT_SOURCE  => 'github',        # Default source if none specified
     PUB_KEY_PATTERN => qr/^(.+)\.pub$/, # Pattern to match username from filename
+    SSH_KEY_PATTERN => qr/^(ssh-rsa|ssh-dss|ssh-ed25519|ecdsa-sha2-nistp256|ecdsa-sha2-nistp384|ecdsa-sha2-nistp521)\s+[A-Za-z0-9+\/]+[=]{0,3}(\s+.+)?$/,
   };
 
   # Initialize counters for summary
@@ -60,7 +61,8 @@ sub cmd_details {
   "Manage users from GitHub/GitLab SSH keys in ./ops/users.yml\n".
   "Usage: genesis <env> do users <init|add|a|remove|r> <[github|gitlab/]username_1> [username_2 ...]\n".
   "Examples:\n".
-  "  genesis <env> do users init                        # Sync users from Vault config to environment\n".
+  "  genesis <env> do users init                        # Copy users from the OCFP config into vault, then add them\n".
+  "  genesis <env> do users add                         # Add the users stored in the environment's vault\n".
   "  genesis <env> do users add dennisjbell gitlab/wayneeseguin github/krutten\n".
   "  genesis <env> do users remove jsmith\n".
   "  genesis <env> do users add ./keys/jsmith.pub       # Local pubkey file\n".
@@ -90,36 +92,8 @@ sub perform {
   }
   $action = $self->{config}{VALID_ACTIONS}{$action};
 
-  # Check if no usernames provided and try to load from Vault
-  if (scalar(@{$self->{args}}) == 0 && $action eq 'add') {
-    info("No usernames provided, checking Vault for users...");
-
-    my $vault = VaultUserManager->new();
-    my $vault_users = $vault->get_all_users();
-
-    if (@$vault_users) {
-      info("Found %d users in Vault, using those...", scalar(@$vault_users));
-
-      # Convert Vault users to arguments format
-      foreach my $user (@$vault_users) {
-        foreach my $key_spec (@{$user->{ssh_keys} || []}) {
-          if ($key_spec =~ /^(github|gitlab):(.+)$/) {
-            push @{$self->{args}}, "$1/$2";
-          } elsif ($key_spec =~ /^file:(.+)$/) {
-            push @{$self->{args}}, $1;
-          }
-        }
-      }
-
-      if (scalar(@{$self->{args}}) == 0) {
-        warning("Vault users found but no SSH key sources to process");
-        return 0;
-      }
-    } else {
-      error("No usernames provided and no users found in Vault");
-      return 0;
-    }
-  }
+  # With no usernames, add the users stored in the environment's vault
+  return $self->add_from_vault() if scalar(@{$self->{args}}) == 0 && $action eq 'add';
 
   # Validate input
   if (scalar(@{$self->{args}}) > $self->{config}{MAX_USERNAMES}) {
@@ -173,6 +147,13 @@ sub perform {
     }
   }
 
+  return $self->write_users_file($action, $users);
+}
+
+# write_users_file - write ops/users.yml and report what was done {{{
+sub write_users_file {
+  my ($self, $action, $users) = @_;
+
   # Generate and write YAML if we have users
   if (keys %$users) {
     info("\nGenerating YAML file...");
@@ -212,6 +193,7 @@ sub perform {
 	return $self->done();
 }
 
+# }}}
 # Core processing functions
 sub detect_and_process_input {
   my ($self, $input) = @_;
@@ -257,7 +239,7 @@ sub process_pubkey_file {
   my @valid_keys;
   foreach my $key (split /\n/, $content) {
     next unless $key =~ /\S/;
-    if ($key =~ /^(ssh-rsa|ssh-dss|ssh-ed25519|ecdsa-sha2-nistp256|ecdsa-sha2-nistp384|ecdsa-sha2-nistp521)\s+[A-Za-z0-9+\/]+[=]{0,3}(\s+.+)?$/) {
+    if ($key =~ $self->{config}{SSH_KEY_PATTERN}) {
       push @valid_keys, $key;
     }
   }
@@ -459,122 +441,105 @@ sub parse_username_with_source {
   };
 }
 
+# handle_init_command - copy the OCFP config users into vault, then add them {{{
 sub handle_init_command {
   my ($self) = @_;
 
-  info("Initializing users from Vault config...");
-
-  # Create VaultUserManager instance
-  my $vault = VaultUserManager->new();
-
-  # Try to find config path across different environment types
-  my $config_env_type = $vault->find_config_path();
-
-  unless ($config_env_type) {
-    warning("No users found in any Vault config path");
-    info("Tried paths for environment types: mgmt, ocf");
-    info("Checking environment Vault path for existing users...");
-
-    # Check if we should look for users in environment path
-    my $env_users = $vault->get_all_users();
-    if (@$env_users) {
-      info("Found %d users in environment Vault path", scalar(@$env_users));
-    } else {
-      info("No users found in environment Vault path either");
-    }
-    return 1;
-  }
-
-  # Set the found environment type
-  if ($config_env_type ne $vault->env_type()) {
-    info("Found config in '%s' environment type (current: %s)", $config_env_type, $vault->env_type());
-    $vault->env_type($config_env_type);
-  }
-
-  # Sync from config to environment
-  info("Syncing users from config to environment...");
-  my $success = $vault->sync_config_to_environment();
-
-  unless ($success) {
-    error("Failed to sync users from config to environment");
+  if (@{$self->{args}}) {
+    error("users init takes no arguments");
     return 0;
   }
 
-  # Get all users from environment path after sync
-  my $vault_users = $vault->get_all_users();
-  info("Synced %d users to environment Vault", scalar(@$vault_users));
-
-  # Convert Vault users to args format and process via normal add logic
-  info("Generating ops/users.yml from Vault users...");
-
-  foreach my $user (@$vault_users) {
-    foreach my $key_spec (@{$user->{ssh_keys} || []}) {
-      if ($key_spec =~ /^(github|gitlab):(.+)$/) {
-        push @{$self->{args}}, "$1/$2";
-      } elsif ($key_spec =~ /^file:(.+)$/) {
-        push @{$self->{args}}, $1;
-      } elsif ($key_spec =~ /^ssh-/) {
-        # Direct SSH keys need special handling - store for later
-        push @{$self->{direct_keys}{$user->{name}}}, $key_spec;
-      }
-    }
+  my $manager = VaultUserManager->new(env => $self->env);
+  my $config_path = $manager->config_path;
+  unless (defined($config_path)) {
+    error(
+      "users init copies users from the OCFP config, and %s does not use the ocfp feature.  ".
+      "Name the users to add instead, as in: genesis %s do users add <username>",
+      $self->env->name, $self->env->name
+    );
+    return 0;
   }
 
-  # Read existing YAML into users hash
-  my $users = $self->parse_yaml($self->{config}{OUTPUT_FILE});
+  my $config_users = $manager->config_users;
+  unless (%$config_users) {
+    error("No users are stored in the OCFP config at %s", $config_path);
+    return 0;
+  }
 
-  # Process all remote/file key sources using existing add logic
-  foreach my $input (@{$self->{args}}) {
+  my $count = $manager->save_env_users($config_users);
+  info("Copied %d users from %s to %s", $count, $config_path, $manager->env_path);
+
+  return $self->add_from_vault($manager);
+}
+
+# }}}
+# add_from_vault - add the users stored in the environment's vault to ops/users.yml {{{
+sub add_from_vault {
+  my ($self, $manager) = @_;
+  $manager //= VaultUserManager->new(env => $self->env);
+
+  my $path = $manager->env_path;
+  my $vault_users = $manager->env_users;
+  unless (%$vault_users) {
+    error(
+      "No usernames were given, and no users are stored in vault at %s.  %s",
+      $path,
+      defined($manager->config_path)
+        ? sprintf("Run `genesis %s do users init` to copy them from the OCFP config, or name the users to add.", $self->env->name)
+        : "Name the users to add."
+    );
+    return 0;
+  }
+  info("Adding %d users stored in vault at %s", scalar(keys %$vault_users), $path);
+
+  my $users = $self->parse_yaml($self->{config}{OUTPUT_FILE});
+  foreach my $name (sort keys %$vault_users) {
     $self->{processed}++;
 
-    eval {
-      my $result = $self->detect_and_process_input($input);
-      if ($result->{success}) {
-        $self->process_user_keys($users, $result->{username}, $result->{keys});
-        $self->{successful}++;
-        my $source = $result->{source} // "file";
-        info("Found %d valid keys for %s from %s",
-          scalar(@{$result->{keys}}),
-          $result->{username},
-          $source
-        );
-      } else {
-        $self->{failed}++;
-      }
-    };
+    eval { $self->validate_username($name) };
     if ($@) {
+      (my $why = $@) =~ s/^\s+|\s+$//g;
+      error("Skipped vault user %s, whose name is not valid: %s", $name, $why);
       $self->{failed}++;
-      my $error = $@;
-      chomp $error;
-      error("Failed processing %s: %s", $input, $error);
+      next;
     }
-  }
 
-  # Add any direct SSH keys from Vault
-  if ($self->{direct_keys}) {
-    foreach my $username (keys %{$self->{direct_keys}}) {
-      $users->{$username} //= { shell => '/bin/bash', ssh_keys => [] };
-      foreach my $key (@{$self->{direct_keys}{$username}}) {
-        push @{$users->{$username}{ssh_keys}}, $key
-          unless grep { $_ eq $key } @{$users->{$username}{ssh_keys}};
+    my @keys;
+    my $n = 0;
+    foreach my $entry (@{$vault_users->{$name}}) {
+      $n++;
+      if ($entry =~ $self->{config}{SSH_KEY_PATTERN}) {
+        push @keys, $entry;
+      } elsif ($entry =~ m{^(github|gitlab)/(\S+)$}) {
+        # Keys fetched for an account belong to the vault username
+        my $result = eval { $self->process_remote_user("$1/$2") };
+        push @keys, @{$result->{keys}} if $result && $result->{success};
+        error("Failed processing entry %d for vault user %s: %s", $n, $name, $@ =~ s/^\s+|\s+$//gr) if $@;
+      } else {
+        warning("Skipped entry %d for vault user %s: it is neither an SSH public key nor a github/ or gitlab/ account", $n, $name);
       }
     }
+
+    if (@keys) {
+      $self->process_user_keys($users, $name, \@keys);
+      $self->{successful}++;
+      info("Found %d valid keys for %s in vault", scalar(@keys), $name);
+    } else {
+      error("No valid SSH keys found for vault user %s", $name);
+      $self->{failed}++;
+    }
   }
 
-  # Write YAML using existing logic
-  if (keys %$users) {
-    my $output_dir = File::Basename::dirname($self->{config}{OUTPUT_FILE});
-    mkdir_or_fail($output_dir, 0755) unless -d $output_dir;
-    $self->write_yaml($self->{config}{OUTPUT_FILE}, $users);
-    info("Initialization complete!");
-    info("Processed: %d, Successful: %d, Failed: %d", $self->{processed}, $self->{successful}, $self->{failed});
-    info("Users written to: %s", $self->{config}{OUTPUT_FILE});
-  } else {
-    warning("No users to write");
+  unless ($self->{successful}) {
+    error("None of the users stored in vault at %s could be added", $path);
+    return 0;
   }
 
-  return 1;
+  return $self->write_users_file('add', $users);
 }
+
+# }}}
 
 1;
 # vim: set ts=2 sw=2 sts=2 noet fdm=marker foldlevel=1:

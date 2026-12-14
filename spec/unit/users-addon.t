@@ -1,0 +1,201 @@
+#!/usr/bin/env perl
+# Unit tests for hooks/addon-users~us.pm.
+#
+# The addon runs through the real Genesis::Hook::Addon, against a fake
+# environment and vault that follow the Genesis 3.2 calls: get(path)
+# answers an empty hash for a path with nothing stored, and set_path(path,
+# data) adds and replaces keys and keeps the others.  GitHub and GitLab
+# lookups are answered from a table, so no test reaches the network.  The
+# ops/users.yml file is written and read with spruce, as Genesis does.
+#
+# Required cases:
+#   (a) init copies the OCFP config users into the environment's secret,
+#       and writes ops/users.yml from that secret.
+#   (b) init refuses an environment without the ocfp feature.
+#   (c) init refuses when the OCFP config holds no users.
+#   (d) add with no usernames writes the environment's vault users into
+#       ops/users.yml, keeping the users already there.
+#   (e) add with no usernames refuses when vault holds no users.
+#   (f) a vault entry that is not a key or an account, or a username that
+#       is not valid, is skipped.
+#   (g) add with a .pub file still works.
+use strict;
+use warnings;
+use FindBin;
+use File::Temp qw(tempdir);
+use Test::More;
+
+my $lib;
+BEGIN { $lib = $ENV{GENESIS_LIB} ? $ENV{GENESIS_LIB} : $ENV{HOME}.'/.genesis/lib' }
+use lib $lib;
+use lib "$FindBin::Bin/../../hooks/lib";
+
+package FakeVault {
+	sub new { bless({store => {}}, shift) }
+	sub get { my ($s, $p) = @_; return {%{$s->{store}{$p} || {}}} }
+	sub set_path {
+		my ($s, $p, $d) = @_;
+		die "set_path given a non-string value\n" if grep { ref } values %$d;
+		$s->{store}{$p}{$_} = $d->{$_} for keys %$d;
+		return $d;
+	}
+}
+package FakeTop {
+	sub new  { bless({dir => $_[1]}, $_[0]) }
+	sub path { "$_[0]{dir}/$_[1]" }
+}
+package FakeKit {
+	sub new { bless({}, shift) }
+	sub id  { 'jumpbox/dev' }
+}
+package FakeEnv {
+	sub new              { my ($c, %a) = @_; bless({ocfp => 1, %a}, $c) }
+	sub name             { 'lab-jumpbox' }
+	sub vault            { $_[0]{vault} }
+	sub top              { $_[0]{top} }
+	sub secrets_base     { '/secret/lab/jumpbox/' }
+	sub is_ocfp          { $_[0]{ocfp} }
+	sub ocfp_config_base { die "ocfp_config_base on an env without ocfp\n" unless $_[0]{ocfp}; '/secret/config/lab/mgmt' }
+}
+package main;
+
+use Genesis qw(load_yaml_file mkfile_or_fail);
+require "$FindBin::Bin/../../hooks/addon-users~us.pm";
+
+my $CONFIG = '/secret/config/lab/mgmt/jumpbox/users';
+my $ENVSEC = '/secret/lab/jumpbox/users';
+my %key = map { $_ => "ssh-ed25519 AAAAC3NzaFAKE".uc($_)." $_\@example" } qw(alice alice2 bob zed carol dave old);
+
+my %remote = ('github.com/bob-gh' => [$key{bob}]);
+{
+	no warnings qw(redefine once);
+	*Genesis::Hook::check_minimum_genesis_version = sub { 1 };
+	*Service::Github::get_user_ssh_keys = sub {
+		my ($s, $user) = @_;
+		my $keys = $remote{"$s->{domain}/$user"};
+		return $keys ? ($keys, undef) : ([], "no such user");
+	};
+}
+
+sub fresh {
+	my (%opts) = @_;
+	my $dir = tempdir(CLEANUP => 1);
+	my $vault = FakeVault->new;
+	my $env = FakeEnv->new(vault => $vault, top => FakeTop->new($dir), %opts);
+	return ($env, $vault, "$dir/ops/users.yml");
+}
+
+sub run_addon {
+	my ($env, @args) = @_;
+	my $hook = Genesis::Hook::Addon::Jumpbox::Users->init(
+		env => $env, kit => FakeKit->new, script => 'users', args => [@args],
+	);
+	my ($rc, $log) = (undef, '');
+	{
+		local *STDERR;
+		open(STDERR, '>', \$log) or die "Cannot capture stderr: $!";
+		$rc = eval { $hook->perform };
+		$log .= "DIED: $@" if $@;
+	}
+	return ($rc, $log);
+}
+
+sub users_in {
+	my ($file) = @_;
+	return undef unless -f $file;
+	my $data = load_yaml_file($file);
+	return {map { $_->{name} => [grep { $_ ne '(( append ))' } @{$_->{ssh_keys}}] } @{$data->{users} || []}};
+}
+
+subtest '(a) init copies the OCFP config users and writes ops/users.yml' => sub {
+	my ($env, $vault, $file) = fresh();
+	$vault->{store}{$CONFIG} = {alice => "$key{alice}\n$key{alice2}", bob => 'github/bob-gh'};
+	$vault->{store}{$ENVSEC} = {alice => $key{old}, zed => $key{zed}};
+
+	my ($rc, $log) = run_addon($env, 'init');
+	ok($rc, 'init succeeds') or diag($log);
+	is_deeply($vault->{store}{$ENVSEC},
+		{alice => "$key{alice}\n$key{alice2}", bob => 'github/bob-gh', zed => $key{zed}},
+		'the config users replace their copies, and other environment users stay');
+	is_deeply(users_in($file), {
+		alice => [$key{alice}, $key{alice2}],
+		bob   => [$key{bob}],
+		zed   => [$key{zed}],
+	}, 'ops/users.yml holds each user, with account keys under the vault username');
+	unlike($log, qr/env_type|mgmt, ocf/, 'no stale environment type messages');
+};
+
+subtest '(b) init refuses an environment without the ocfp feature' => sub {
+	my ($env, $vault, $file) = fresh(ocfp => 0);
+	my ($rc, $log) = run_addon($env, 'init');
+	ok(!$rc, 'init fails');
+	like($log, qr/ocfp/, 'and says the ocfp feature is needed');
+	ok(!-e $file, 'no ops/users.yml is written');
+	is_deeply($vault->{store}, {}, 'nothing is written to vault');
+};
+
+subtest '(c) init refuses when the OCFP config holds no users' => sub {
+	my ($env, $vault, $file) = fresh();
+	my ($rc, $log) = run_addon($env, 'init');
+	ok(!$rc, 'init fails');
+	like($log, qr/\Q$CONFIG\E/, 'and names the path it read');
+	ok(!-e $file, 'no ops/users.yml is written');
+};
+
+subtest '(d) add with no usernames writes the vault users' => sub {
+	my ($env, $vault, $file) = fresh();
+	mkdir(File::Basename::dirname($file));
+	mkfile_or_fail($file, "users:\n- name: carol\n  shell: /bin/zsh\n  ssh_keys:\n  - (( append ))\n  - $key{carol}\n");
+	$vault->{store}{$ENVSEC} = {alice => $key{alice}, bob => 'github/bob-gh'};
+
+	my ($rc, $log) = run_addon($env, 'add');
+	ok($rc, 'add succeeds') or diag($log);
+	is_deeply(users_in($file), {
+		alice => [$key{alice}],
+		bob   => [$key{bob}],
+		carol => [$key{carol}],
+	}, 'the vault users are added beside the users already there');
+	my ($carol) = grep { $_->{name} eq 'carol' } @{load_yaml_file($file)->{users}};
+	is($carol->{shell}, '/bin/zsh', 'an existing shell is kept');
+};
+
+subtest '(e) add with no usernames refuses when vault holds no users' => sub {
+	my ($env, $vault, $file) = fresh();
+	my ($rc, $log) = run_addon($env, 'add');
+	ok(!$rc, 'add fails');
+	like($log, qr/\Q$ENVSEC\E/, 'and names the path it read');
+	like($log, qr/users init/, 'and points at users init');
+	ok(!-e $file, 'no ops/users.yml is written');
+
+	my ($plain) = fresh(ocfp => 0);
+	($rc, $log) = run_addon($plain, 'add');
+	ok(!$rc, 'add fails without the ocfp feature too');
+	unlike($log, qr/users init/, 'and does not point at users init, which needs it');
+};
+
+subtest '(f) entries and usernames that cannot be used are skipped' => sub {
+	my ($env, $vault, $file) = fresh();
+	$vault->{store}{$ENVSEC} = {
+		alice       => $key{alice},
+		frank       => 'not-a-key',
+		'bad_name!' => $key{dave},
+		gina        => 'github/no-such-user',
+	};
+	my ($rc, $log) = run_addon($env, 'add');
+	ok($rc, 'add still succeeds for the usable users') or diag($log);
+	is_deeply(users_in($file), {alice => [$key{alice}]}, 'only the usable user is written');
+	like($log, qr/frank/, 'the entry that is not a key is reported');
+	like($log, qr/bad_name!/, 'the invalid username is reported');
+	unlike($log, qr/AAAAC3Nza/, 'no key is printed');
+};
+
+subtest '(g) add with a .pub file still works' => sub {
+	my ($env, $vault, $file) = fresh();
+	my $dir = tempdir(CLEANUP => 1);
+	mkfile_or_fail("$dir/dave.pub", "$key{dave}\n");
+	my ($rc, $log) = run_addon($env, 'add', "$dir/dave.pub");
+	ok($rc, 'add succeeds') or diag($log);
+	is_deeply(users_in($file), {dave => [$key{dave}]}, 'the file user is written');
+};
+
+done_testing;
