@@ -444,6 +444,7 @@ subtest '(o) init syncs the copied users, and add only adds' => sub {
 	is_deeply(users_in($file), {alice => [$key{alice}], zed => [$key{zold}, $key{zed}]},
 		'a copied user has exactly the config keys, and a user only in vault gains keys');
 	ok(!entry_for($file, 'alice')->{sudo}, 'and the synced user keeps its other fields');
+	like($log =~ s/\s+/ /gr, qr/Removed 1 key of alice from ops\/users\.yml that is no longer/, 'and it counts the removed key');
 
 	($env, $vault, $file) = fresh();
 	$seed->($file);

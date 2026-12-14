@@ -731,7 +731,8 @@ sub add_resolved_users {
       if (!@$keys) {
         warning("Removed every key of %s from ops/users.yml, because none of its entries in the OCFP config is a usable key", $name);
       } elsif ($dropped) {
-        info("Removed %d keys of %s from ops/users.yml that are no longer in the OCFP config", $dropped, $name);
+        info("Removed %d %s of %s from ops/users.yml that %s no longer in the OCFP config",
+          $dropped, $dropped == 1 ? 'key' : 'keys', $name, $dropped == 1 ? 'is' : 'are');
       }
     } else {
       warning("Kept every key of %s in ops/users.yml, because an account in its entries could not be fetched", $name)
