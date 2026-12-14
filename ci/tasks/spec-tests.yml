@@ -12,6 +12,10 @@ inputs:
 - name: git-ci
 
 run:
-  dir: git/spec
-  path: ginkgo
-  args: [ "-p", "." ]
+  dir: git
+  path: sh
+  args:
+  - -ec
+  - |
+    (cd spec && ginkgo -p .)
+    prove -lv spec/unit/
