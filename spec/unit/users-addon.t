@@ -30,6 +30,8 @@
 #       every source, and reported by user and position without its text.
 #   (n) vault usernames follow the Linux account rule, with no GitHub
 #       lookup for literal keys, and init writes nothing when it will fail.
+#   (o) init makes each copied user's keys equal the config's keys, while
+#       a bare add and a named add only add keys.
 use strict;
 use warnings;
 use FindBin;
@@ -78,7 +80,7 @@ require "$FindBin::Bin/../../hooks/addon-users~us.pm";
 
 my $CONFIG = '/secret/config/lab/mgmt/jumpbox/users';
 my $ENVSEC = '/secret/lab/jumpbox/users';
-my %key = map { $_ => "ssh-ed25519 AAAAC3NzaFAKE".uc($_)." $_\@example" } qw(alice alice2 bob zed carol dave old);
+my %key = map { $_ => "ssh-ed25519 AAAAC3NzaFAKE".uc($_)." $_\@example" } qw(alice alice2 bob zed carol dave old zold);
 
 my %remote = ('github.com/bob-gh' => [$key{bob}]);
 my $lookups = 0;
@@ -416,6 +418,55 @@ subtest '(n) vault usernames follow the Linux account rule' => sub {
 	ok(!$rc, 'init fails when no copied user has a usable key');
 	ok(!exists $vault->{store}{$ENVSEC}, 'and writes nothing to vault');
 	ok(!-e $file, 'or to ops/users.yml');
+};
+
+subtest '(o) init syncs the copied users, and add only adds' => sub {
+	my $seed = sub {
+		my ($file) = @_;
+		mkdir(File::Basename::dirname($file));
+		mkfile_or_fail($file, "- name: alice\n  sudo: false\n  ssh_keys: [$key{old}]\n- name: zed\n  ssh_keys: [$key{zold}]\n");
+	};
+
+	my ($env, $vault, $file) = fresh();
+	$seed->($file);
+	$vault->{store}{$CONFIG} = {alice => $key{alice}};
+	$vault->{store}{$ENVSEC} = {zed => $key{zed}};
+	my ($rc, $log) = run_addon($env, 'init');
+	ok($rc, 'init succeeds') or diag($log);
+	is_deeply(users_in($file), {alice => [$key{alice}], zed => [$key{zold}, $key{zed}]},
+		'a copied user has exactly the config keys, and a user only in vault gains keys');
+	ok(!entry_for($file, 'alice')->{sudo}, 'and the synced user keeps its other fields');
+
+	($env, $vault, $file) = fresh();
+	$seed->($file);
+	$vault->{store}{$ENVSEC} = {alice => $key{alice}};
+	($rc, $log) = run_addon($env, 'add');
+	ok($rc, 'a bare add succeeds') or diag($log);
+	is_deeply(users_in($file)->{alice}, [$key{old}, $key{alice}], 'a bare add keeps the old key');
+
+	($env, $vault, $file) = fresh();
+	$seed->($file);
+	my $dir = tempdir(CLEANUP => 1);
+	mkfile_or_fail("$dir/alice.pub", "$key{alice}\n");
+	($rc, $log) = run_addon($env, 'add', "$dir/alice.pub");
+	ok($rc, 'a named add succeeds') or diag($log);
+	is_deeply(users_in($file)->{alice}, [$key{old}, $key{alice}], 'a named add keeps the old key');
+
+	($env, $vault, $file) = fresh();
+	$seed->($file);
+	$vault->{store}{$CONFIG} = {alice => "github/no-such-user\n$key{alice}"};
+	($rc, $log) = run_addon($env, 'init');
+	ok($rc, 'init succeeds when an account cannot be fetched') or diag($log);
+	is_deeply(users_in($file)->{alice}, [$key{old}, $key{alice}], 'and keeps that user\'s old keys');
+	like($log, qr/Kept every key of alice/, 'and says so');
+
+	($env, $vault, $file) = fresh();
+	$seed->($file);
+	$vault->{store}{$CONFIG} = {alice => 'not-a-key', bob => 'github/bob-gh'};
+	($rc, $log) = run_addon($env, 'init');
+	ok($rc, 'init succeeds when one copied user has no usable key') or diag($log);
+	is_deeply(users_in($file)->{alice}, [], 'and removes that user\'s keys');
+	like($log, qr/Removed every key of alice/, 'and says so');
 };
 
 done_testing;

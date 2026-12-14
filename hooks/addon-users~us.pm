@@ -345,6 +345,7 @@ sub process_remote_user {
     error("Failed to fetch keys for $username from $source: $err");
     return {
       success => 0,
+      fetch_failed => 1,
       username => $username,
       keys => [],
       source => $source
@@ -611,7 +612,7 @@ sub handle_init_command {
   # leaves vault and ops/users.yml as they were.
   my $vault_users = {%{$manager->env_users}, %copy};
   my $resolved = $self->resolve_vault_users($vault_users);
-  unless (%$resolved) {
+  unless (grep { @{$_->{keys}} } values %$resolved) {
     error("None of the users stored in vault at %s or copied from %s could be added", $manager->env_path, $config_path);
     return 0;
   }
@@ -619,7 +620,7 @@ sub handle_init_command {
   my $count = $manager->save_env_users(\%copy);
   info("Copied %d users from %s to %s", $count, $config_path, $manager->env_path);
 
-  return $self->add_resolved_users($resolved);
+  return $self->add_resolved_users($resolved, {map { $_ => 1 } keys %copy});
 }
 
 # }}}
@@ -643,7 +644,7 @@ sub add_from_vault {
   info("Adding %d users stored in vault at %s", scalar(keys %$vault_users), $path);
 
   my $resolved = $self->resolve_vault_users($vault_users);
-  unless (%$resolved) {
+  unless (grep { @{$_->{keys}} } values %$resolved) {
     error("None of the users stored in vault at %s could be added", $path);
     return 0;
   }
@@ -666,7 +667,7 @@ sub resolve_vault_users {
       next;
     }
 
-    my @keys;
+    my (@keys, $incomplete);
     my $n = 0;
     foreach my $entry (@{$vault_users->{$name}}) {
       $n++;
@@ -676,14 +677,15 @@ sub resolve_vault_users {
         # Keys fetched for an account belong to the vault username
         my $result = eval { $self->process_remote_user("$1/$2") };
         push @keys, @{$result->{keys}} if $result && $result->{success};
+        $incomplete = 1 if $@ || !$result || $result->{fetch_failed};
         error("Failed processing entry %d for vault user %s: %s", $n, $name, $@ =~ s/^\s+|\s+$//gr) if $@;
       } else {
         warning("Skipped entry %d for vault user %s: it is neither an SSH public key nor a github/ or gitlab/ account", $n, $name);
       }
     }
 
+    $resolved{$name} = {keys => \@keys, complete => !$incomplete};
     if (@keys) {
-      $resolved{$name} = \@keys;
       $self->{successful}++;
       info("Found %d valid keys for %s in vault", scalar(@keys), $name);
     } else {
@@ -697,10 +699,39 @@ sub resolve_vault_users {
 
 # }}}
 # add_resolved_users - write the resolved vault users' keys to ops/users.yml {{{
+#
+# The keys of a user named in $sync, which users init copied from the OCFP
+# config, become exactly the keys resolved from that config, so a key taken
+# out of the config leaves ops/users.yml.  Every other user's keys are only
+# added to.  When an account in a synced user's entries could not be
+# fetched, that user's keys are only added to as well, so an outage at
+# GitHub or GitLab never removes a key.
 sub add_resolved_users {
-  my ($self, $resolved) = @_;
+  my ($self, $resolved, $sync) = @_;
+  $sync //= {};
   my $users = $self->parse_yaml($self->{config}{OUTPUT_FILE});
-  $self->process_user_keys($users, $_, $resolved->{$_}) for sort keys %$resolved;
+
+  foreach my $name (sort keys %$resolved) {
+    my $keys = $resolved->{$name}{keys};
+    if ($sync->{$name} && $resolved->{$name}{complete}) {
+      next unless @$keys || $users->{$name};
+      $users->{$name} //= {shell => '/bin/bash'};
+      my %kept = map { $_ => 1 } @$keys;
+      my $dropped = grep { !$kept{$_} } @{$users->{$name}{ssh_keys} || []};
+      my %seen;
+      $users->{$name}{ssh_keys} = [grep { !$seen{$_}++ } @$keys];
+      if (!@$keys) {
+        warning("Removed every key of %s from ops/users.yml, because none of its entries in the OCFP config is a usable key", $name);
+      } elsif ($dropped) {
+        info("Removed %d keys of %s from ops/users.yml that are no longer in the OCFP config", $dropped, $name);
+      }
+    } else {
+      warning("Kept every key of %s in ops/users.yml, because an account in its entries could not be fetched", $name)
+        if $sync->{$name};
+      $self->process_user_keys($users, $name, $keys) if @$keys;
+    }
+  }
+
   return $self->write_users_file('add', $users);
 }
 
