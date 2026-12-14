@@ -28,6 +28,8 @@
 #   (l) a rewrite keeps every field of the users already in the file.
 #   (m) a key that could break the release's shell quoting is refused from
 #       every source, and reported by user and position without its text.
+#   (n) vault usernames follow the Linux account rule, with no GitHub
+#       lookup for literal keys, and init writes nothing when it will fail.
 use strict;
 use warnings;
 use FindBin;
@@ -79,11 +81,13 @@ my $ENVSEC = '/secret/lab/jumpbox/users';
 my %key = map { $_ => "ssh-ed25519 AAAAC3NzaFAKE".uc($_)." $_\@example" } qw(alice alice2 bob zed carol dave old);
 
 my %remote = ('github.com/bob-gh' => [$key{bob}]);
+my $lookups = 0;
 {
 	no warnings qw(redefine once);
 	*Genesis::Hook::check_minimum_genesis_version = sub { 1 };
 	*Service::Github::get_user_ssh_keys = sub {
 		my ($s, $user) = @_;
+		$lookups++;
 		my $keys = $remote{"$s->{domain}/$user"};
 		return $keys ? ($keys, undef) : ([], "no such user");
 	};
@@ -372,6 +376,46 @@ subtest '(m) keys that could break shell quoting are refused from every source' 
 	is_deeply(users_in($file), {'frank-gh' => [$good]}, 'only the safe fetched key is written');
 	like($log, qr/key 1 fetched for frank-gh from github/, 'the refused fetched key is reported');
 	unlike($log, qr/FAKEBAD/, 'no refused key is printed');
+};
+
+subtest '(n) vault usernames follow the Linux account rule' => sub {
+	my ($env, $vault, $file) = fresh();
+	$vault->{store}{$ENVSEC} = {
+		'john.smith' => $key{alice},
+		svc_ci       => $key{bob},
+		_x9          => $key{zed},
+		Upper        => $key{carol},
+		'a=b'        => $key{dave},
+		'1abc'       => $key{dave},
+		('a' x 33)   => $key{dave},
+	};
+	$lookups = 0;
+	my ($rc, $log) = run_addon($env, 'add');
+	ok($rc, 'a bare add succeeds') or diag($log);
+	is_deeply(users_in($file), {'john.smith' => [$key{alice}], svc_ci => [$key{bob}], _x9 => [$key{zed}]},
+		'Linux account names are added, and the others are not');
+	like($log, qr/Skipped vault user \Q$_\E:/, "$_ is reported") for ('Upper', 'a=b', '1abc', 'a' x 33);
+	is($lookups, 0, 'no account is looked up for users whose entries are keys');
+
+	($env, $vault, $file) = fresh();
+	$vault->{store}{$CONFIG} = {'a=b' => $key{alice}, Bad => $key{bob}};
+	($rc, $log) = run_addon($env, 'init');
+	ok(!$rc, 'init fails when no config user has a valid name');
+	ok(!exists $vault->{store}{$ENVSEC}, 'and writes nothing to vault');
+	ok(!-e $file, 'or to ops/users.yml');
+
+	($env, $vault, $file) = fresh();
+	$vault->{store}{$CONFIG} = {'a=b' => $key{alice}, 'first.last' => $key{bob}};
+	($rc, $log) = run_addon($env, 'init');
+	ok($rc, 'init succeeds when a config user has a valid name') or diag($log);
+	is_deeply($vault->{store}{$ENVSEC}, {'first.last' => $key{bob}}, 'and copies only that user to vault');
+
+	($env, $vault, $file) = fresh();
+	$vault->{store}{$CONFIG} = {alice => 'not-a-key', bob => 'github/no-such-user'};
+	($rc, $log) = run_addon($env, 'init');
+	ok(!$rc, 'init fails when no copied user has a usable key');
+	ok(!exists $vault->{store}{$ENVSEC}, 'and writes nothing to vault');
+	ok(!-e $file, 'or to ops/users.yml');
 };
 
 done_testing;

@@ -592,17 +592,41 @@ sub handle_init_command {
     return 0;
   }
 
-  my $count = $manager->save_env_users($config_users);
+  # Only users with valid account names are copied, so nothing that the
+  # next steps would refuse reaches vault.
+  my %copy;
+  foreach my $name (sort keys %$config_users) {
+    if (my $why = $self->account_name_problem($name)) {
+      error("Skipped OCFP config user %s: %s", $name, $why);
+      next;
+    }
+    $copy{$name} = $config_users->{$name};
+  }
+  unless (%copy) {
+    error("None of the users stored in the OCFP config at %s could be copied", $config_path);
+    return 0;
+  }
+
+  # Every key is resolved before anything is written, so a run that fails
+  # leaves vault and ops/users.yml as they were.
+  my $vault_users = {%{$manager->env_users}, %copy};
+  my $resolved = $self->resolve_vault_users($vault_users);
+  unless (%$resolved) {
+    error("None of the users stored in vault at %s or copied from %s could be added", $manager->env_path, $config_path);
+    return 0;
+  }
+
+  my $count = $manager->save_env_users(\%copy);
   info("Copied %d users from %s to %s", $count, $config_path, $manager->env_path);
 
-  return $self->add_from_vault($manager);
+  return $self->add_resolved_users($resolved);
 }
 
 # }}}
 # add_from_vault - add the users stored in the environment's vault to ops/users.yml {{{
 sub add_from_vault {
-  my ($self, $manager) = @_;
-  $manager //= VaultUserManager->new(env => $self->env);
+  my ($self) = @_;
+  my $manager = VaultUserManager->new(env => $self->env);
 
   my $path = $manager->env_path;
   my $vault_users = $manager->env_users;
@@ -618,14 +642,26 @@ sub add_from_vault {
   }
   info("Adding %d users stored in vault at %s", scalar(keys %$vault_users), $path);
 
-  my $users = $self->parse_yaml($self->{config}{OUTPUT_FILE});
+  my $resolved = $self->resolve_vault_users($vault_users);
+  unless (%$resolved) {
+    error("None of the users stored in vault at %s could be added", $path);
+    return 0;
+  }
+
+  return $self->add_resolved_users($resolved);
+}
+
+# }}}
+# resolve_vault_users - the keys of each usable vault user, fetched and checked {{{
+sub resolve_vault_users {
+  my ($self, $vault_users) = @_;
+  my %resolved;
+
   foreach my $name (sort keys %$vault_users) {
     $self->{processed}++;
 
-    eval { $self->validate_username($name) };
-    if ($@) {
-      (my $why = $@) =~ s/^\s+|\s+$//g;
-      error("Skipped vault user %s, whose name is not valid: %s", $name, $why);
+    if (my $why = $self->account_name_problem($name)) {
+      error("Skipped vault user %s: %s", $name, $why);
       $self->{failed}++;
       next;
     }
@@ -647,7 +683,7 @@ sub add_from_vault {
     }
 
     if (@keys) {
-      $self->process_user_keys($users, $name, \@keys);
+      $resolved{$name} = \@keys;
       $self->{successful}++;
       info("Found %d valid keys for %s in vault", scalar(@keys), $name);
     } else {
@@ -656,12 +692,25 @@ sub add_from_vault {
     }
   }
 
-  unless ($self->{successful}) {
-    error("None of the users stored in vault at %s could be added", $path);
-    return 0;
-  }
+  return \%resolved;
+}
 
+# }}}
+# add_resolved_users - write the resolved vault users' keys to ops/users.yml {{{
+sub add_resolved_users {
+  my ($self, $resolved) = @_;
+  my $users = $self->parse_yaml($self->{config}{OUTPUT_FILE});
+  $self->process_user_keys($users, $_, $resolved->{$_}) for sort keys %$resolved;
   return $self->write_users_file('add', $users);
+}
+
+# }}}
+# account_name_problem - why a vault username cannot be a Linux account, or undef {{{
+sub account_name_problem {
+  my ($self, $name) = @_;
+  return undef if ($name // '') =~ /\A[a-z_][a-z0-9_.-]{0,31}\z/;
+  return "its name is not a valid Linux account name, which starts with a lowercase letter or an underscore, ".
+         "holds only lowercase letters, digits, underscores, hyphens, and dots, and has at most 32 characters";
 }
 
 # }}}
