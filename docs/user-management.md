@@ -81,7 +81,7 @@ The kit loads the file into `params.users`, and the environment file merges afte
 
 ## Managing Users with the `users` Addon
 
-The `users` addon allows you to dynamically manage users by fetching SSH keys from various sources and updating the `ops/users.yml` file. The deployment loads that file only when the environment sets `params.users_file: ops/users.yml`, and the addon says so after it writes when the environment does not.
+The `users` addon allows you to dynamically manage users by fetching SSH keys from various sources and updating the `ops/users.yml` file. The deployment loads that file only when the environment sets `params.users_file: ops/users.yml`. When the environment does not set it, the addon says so after it writes.
 
 ### Adding Users
 
@@ -134,7 +134,7 @@ The two commands treat existing keys differently:
 
 - `users init`
 
-  It makes the keys in `ops/users.yml` of each user it copied equal to that user's keys in the OCFP config, so a key taken out of the config leaves the file, and it keeps that user's other fields. When a `github/` or `gitlab/` account in a copied user's entries cannot be fetched, it only adds to that user's keys and says so. For the users that are only in the environment's users secret, it only adds keys.
+  It makes each copied user's keys in `ops/users.yml` match that user's keys in the OCFP config, so a key taken out of the config leaves the file, and it keeps that user's other fields. When a `github/` or `gitlab/` account in a copied user's entries cannot be fetched, it only adds to that user's keys and says so. For the users that are only in the environment's users secret, it only adds keys.
 
 - `users add`, bare or with names
 
