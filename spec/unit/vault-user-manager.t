@@ -20,6 +20,8 @@
 #   (d) saved users read back, and a save keeps the users it does not name.
 #   (e) the OCFP config users are read from the secret the ocfp CLI writes.
 #   (f) an environment without the ocfp feature has no config users.
+#   (g) a read that raises, as the development Genesis lib's get does when
+#       a read fails, reaches the caller rather than reading as no users.
 use strict;
 use warnings;
 use FindBin;
@@ -31,10 +33,11 @@ use lib $lib;
 use lib "$FindBin::Bin/../../hooks/lib";
 
 package FakeVault {
-	sub new { bless({store => {}, calls => []}, shift) }
+	sub new { bless({store => {}, calls => [], fail => {}}, shift) }
 	sub get {
 		my ($s, $p) = @_;
 		push @{$s->{calls}}, $p;
+		die "Could not read $p from vault\n" if $s->{fail}{$p};
 		return {%{$s->{store}{$p} || {}}};
 	}
 	sub set_path {
@@ -100,6 +103,15 @@ subtest '(f) an environment without the ocfp feature' => sub {
 	my $plain = VaultUserManager->new(env => FakeEnv->new(vault => $vault, ocfp => 0));
 	is($plain->config_path, undef, 'has no config path');
 	is_deeply($plain->config_users, {}, 'and no config users');
+};
+
+subtest '(g) a read that raises reaches the caller' => sub {
+	my $failing = FakeVault->new;
+	$failing->{fail}{$_} = 1 for '/secret/lab/jumpbox/users', '/secret/config/lab/mgmt/jumpbox/users';
+	my $m = VaultUserManager->new(env => FakeEnv->new(vault => $failing));
+	ok(!eval { $m->env_users; 1 }, 'env_users raises');
+	like($@, qr/Could not read/, 'with the read error');
+	ok(!eval { $m->config_users; 1 }, 'config_users raises');
 };
 
 done_testing;

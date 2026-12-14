@@ -5,7 +5,9 @@
 # environment and vault that follow the Genesis 3.2 calls: get(path)
 # answers an empty hash for a path with nothing stored, and set_path(path,
 # data) adds and replaces keys and keeps the others.  GitHub and GitLab
-# lookups are answered from a table, so no test reaches the network.  The
+# lookups are answered from a table, so no test reaches the network.  A
+# path can be marked to fail, which models the development Genesis lib,
+# whose get raises when a read fails rather than when nothing is stored.  The
 # ops/users.yml file is written and read with spruce, as Genesis does.
 #
 # Required cases:
@@ -33,6 +35,7 @@
 #   (o) init makes each copied user's keys equal the config's keys, while
 #       a bare add and a named add only add keys.
 #   (p) a remove that changes nothing says so, and writes nothing.
+#   (q) a vault read that raises stops the addon before it writes anything.
 use strict;
 use warnings;
 use FindBin;
@@ -45,8 +48,12 @@ use lib $lib;
 use lib "$FindBin::Bin/../../hooks/lib";
 
 package FakeVault {
-	sub new { bless({store => {}}, shift) }
-	sub get { my ($s, $p) = @_; return {%{$s->{store}{$p} || {}}} }
+	sub new { bless({store => {}, fail => {}}, shift) }
+	sub get {
+		my ($s, $p) = @_;
+		die "Could not read $p from vault\n" if $s->{fail}{$p};
+		return {%{$s->{store}{$p} || {}}};
+	}
 	sub set_path {
 		my ($s, $p, $d) = @_;
 		die "set_path given a non-string value\n" if grep { ref } values %$d;
@@ -485,6 +492,23 @@ subtest '(p) a remove that changes nothing says so' => sub {
 	ok($rc, 'removing a user who is not in the file succeeds');
 	is(do { local (@ARGV, $/) = ($file); <> }, $text, 'and leaves the file as it was');
 	unlike($log, qr/Successfully updated|has been updated/, 'and does not claim an update');
+};
+
+subtest '(q) a vault read that raises stops the addon before any write' => sub {
+	for my $case (
+		[init => $CONFIG], [init => $ENVSEC], [add => $ENVSEC],
+	) {
+		my ($action, $failing) = @$case;
+		my ($env, $vault, $file) = fresh();
+		$vault->{store}{$CONFIG} = {alice => $key{alice}};
+		$vault->{store}{$ENVSEC} = {zed => $key{zed}};
+		$vault->{fail}{$failing} = 1;
+		my ($rc, $log) = run_addon($env, $action);
+		ok(!$rc, "$action fails when $failing cannot be read");
+		like($log, qr/Could not read \Q$failing\E/, 'and the read error reaches the operator');
+		is_deeply($vault->{store}{$ENVSEC}, {zed => $key{zed}}, 'and vault is unchanged');
+		ok(!-e $file, 'and no ops/users.yml is written');
+	}
 };
 
 done_testing;
