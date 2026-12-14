@@ -49,6 +49,7 @@ sub init {
   $obj->{processed} = 0;
   $obj->{successful} = 0;
   $obj->{failed} = 0;
+  $obj->{removed} = 0;
 
   # Cache Service::Github instances per domain
   $obj->{github_services} = {};
@@ -94,6 +95,10 @@ sub perform {
 
   # With no usernames, add the users stored in the environment's vault
   return $self->add_from_vault() if scalar(@{$self->{args}}) == 0 && $action eq 'add';
+  unless (scalar(@{$self->{args}})) {
+    error("users remove needs the usernames to remove");
+    return 0;
+  }
 
   # Validate input
   if (scalar(@{$self->{args}}) > $self->{config}{MAX_USERNAMES}) {
@@ -142,8 +147,12 @@ sub perform {
     foreach my $username_spec (@{$self->{args}}) {
       my $info = $self->parse_username_with_source($username_spec);
       my $username = $info->{username};
-      delete $users->{$username};
-      info("Removed user %s", $username);
+      if (delete $users->{$username}) {
+        $self->{removed}++;
+        info("Removed user %s", $username);
+      } else {
+        warning("User %s is not in %s", $username, $self->{config}{OUTPUT_FILE});
+      }
     }
   }
 
@@ -154,8 +163,8 @@ sub perform {
 sub write_users_file {
   my ($self, $action, $users) = @_;
 
-  # Generate and write YAML if we have users
-  if (keys %$users) {
+  # Write the file when there are users, or when a removal emptied it
+  if (keys %$users || ($action eq 'remove' && -f $self->{config}{OUTPUT_FILE})) {
     info("\nGenerating YAML file...");
 
     eval {
@@ -185,7 +194,7 @@ sub write_users_file {
     info("Successful: %d", $self->{successful});
     error("Failed: %d", $self->{failed}) if $self->{failed};
   } else {
-    info("Users removed: %d", scalar(@{$self->{args}}));
+    info("Users removed: %d", $self->{removed});
   }
 
   info("Successfully updated users ops file: %s", $self->{config}{OUTPUT_FILE});

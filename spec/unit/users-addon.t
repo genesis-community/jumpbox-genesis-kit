@@ -19,6 +19,8 @@
 #   (f) a vault entry that is not a key or an account, or a username that
 #       is not valid, is skipped.
 #   (g) add with a .pub file still works.
+#   (h) remove takes the last user out of the file, reports a user who
+#       is not there, and needs a username.
 use strict;
 use warnings;
 use FindBin;
@@ -196,6 +198,25 @@ subtest '(g) add with a .pub file still works' => sub {
 	my ($rc, $log) = run_addon($env, 'add', "$dir/dave.pub");
 	ok($rc, 'add succeeds') or diag($log);
 	is_deeply(users_in($file), {dave => [$key{dave}]}, 'the file user is written');
+};
+
+subtest '(h) remove' => sub {
+	my ($env, $vault, $file) = fresh();
+	my $dir = tempdir(CLEANUP => 1);
+	mkfile_or_fail("$dir/dave.pub", "$key{dave}\n");
+	run_addon($env, 'add', "$dir/dave.pub");
+
+	my ($rc, $log) = run_addon($env, 'remove', 'nobody');
+	ok($rc, 'removing a user who is not there succeeds');
+	like($log, qr/nobody is not in/, 'and says the user is not there');
+	like($log, qr/Users removed: 0/, 'and counts no removals');
+
+	($rc, $log) = run_addon($env, 'remove', 'dave');
+	ok($rc, 'removing the last user succeeds') or diag($log);
+	is_deeply(users_in($file), {}, 'and the file holds no users');
+
+	($rc, $log) = run_addon($env, 'remove');
+	ok(!$rc, 'remove with no usernames fails');
 };
 
 done_testing;
