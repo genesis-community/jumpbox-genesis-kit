@@ -11,6 +11,7 @@ This document explains how to manage users in the Jumpbox Genesis Kit.
 - [Managing Users with the `users` Addon](#managing-users-with-the-users-addon)
   - [Adding Users](#adding-users)
   - [Removing Users](#removing-users)
+  - [Adding Users Stored in Vault](#adding-users-stored-in-vault)
   - [Key Source Options](#key-source-options)
 - [Examples](#examples)
   - [Adding Users from GitHub](#adding-users-from-github)
@@ -55,45 +56,32 @@ params:
 
 For better maintainability, you can define users in a separate file:
 
-1. Create a file (e.g., `users.yml`) with your user definitions:
+1. Create a file, such as `ops/users.yml`, that holds the list of users itself, with no `users:` key above it and no `(( append ))` operator in it:
 
 ```yaml
-users:
-  - name: jsmith
-    shell: /bin/bash
-    ssh_keys:
-      - (( append ))
-      - ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAABAQ...
-  - name: auser
-    shell: /bin/zsh
-    ssh_keys:
-      - (( append ))
-      - ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAI...
+- name: jsmith
+  shell: /bin/bash
+  ssh_keys:
+    - ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAABAQ...
+- name: auser
+  shell: /bin/zsh
+  sudo: false
+  ssh_keys:
+    - ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAI...
 ```
 
-2. Reference this file in your environment file:
+2. Reference this file in your environment file, by its path from the root of the deployment repository:
 
 ```yaml
 params:
-  users_file: users.yml
+  users_file: ops/users.yml
 ```
 
-3. Alternatively, you can use both approaches together:
-
-```yaml
-params:
-  users_file: users.yml
-  users:
-    - (( append ))
-    - name: additional_user
-      shell: /bin/bash
-      ssh_keys:
-        - ssh-rsa AAAAB3Nza...
-```
+The kit loads the file into `params.users`, and the environment file merges after it. A `users` list in the environment file therefore replaces the file's list, even when that list starts with `(( append ))`, so we keep every user either in the environment file or in the users file. A user without a `sudo` key gets sudo on the jumpbox, and `sudo: false` keeps that account out of the sudoers group.
 
 ## Managing Users with the `users` Addon
 
-The `users` addon allows you to dynamically manage users by fetching SSH keys from various sources and updating the `ops/users.yml` file.
+The `users` addon allows you to dynamically manage users by fetching SSH keys from various sources and updating the `ops/users.yml` file. The deployment loads that file only when the environment sets `params.users_file: ops/users.yml`, and the addon says so after it writes when the environment does not.
 
 ### Adding Users
 
@@ -123,6 +111,36 @@ genesis do <env> -- users remove <username>
 genesis do my-env -- users remove jsmith              # Remove a user
 genesis do my-env -- users remove gitlab/jsmith       # Remove a user (source prefix is ignored)
 ```
+
+A remove that names no user in `ops/users.yml` leaves the file as it was and says that it is unchanged.
+
+### Adding Users Stored in Vault
+
+The addon can add users that are kept in vault, so we don't have to name them on the command line.
+
+```bash
+# Add every user stored in the environment's users secret
+genesis my-env do users add
+
+# Copy the users in the OCFP config into that secret, then add them
+genesis my-env do users init
+```
+
+The environment's users secret is `users` under the environment's secrets path, such as `secret/lab/mgmt/jumpbox/users` for an environment named `lab-mgmt`. It has one key per user, and each key holds the user's entries, one per line. An entry is either an SSH public key or a `github/<account>` or `gitlab/<account>` name, and the keys fetched for an account go to the vault username. A bare `users add` adds every user in that secret, and it stops with an error when the secret holds no users.
+
+On an environment with the `ocfp` feature, `users init` reads the users that the `ocfp` CLI stores at `jumpbox/users` under the environment's OCFP config path, such as `secret/config/<bloc>/mgmt/jumpbox/users`. When nothing has written that secret, `users init` stops with an error that says no users are stored in the OCFP config. Otherwise it copies the users whose names are valid into the environment's users secret, where they replace any earlier copies of the same users and leave the other users alone. Then it adds every user in the environment's users secret to `ops/users.yml`. Without the `ocfp` feature, `users init` stops with an error.
+
+The two commands treat existing keys differently:
+
+- `users init`
+
+  It makes the keys in `ops/users.yml` of each user it copied equal to that user's keys in the OCFP config, so a key taken out of the config leaves the file, and it keeps that user's other fields. When a `github/` or `gitlab/` account in a copied user's entries cannot be fetched, it only adds to that user's keys and says so. For the users that are only in the environment's users secret, it only adds keys.
+
+- `users add`, bare or with names
+
+  It only adds keys, and never removes a key from `ops/users.yml`. To revoke a key that it added, we run `users remove <name>` and then add the user again.
+
+`users init` fetches and checks every key before it writes anything, so a run that cannot add any user leaves vault and `ops/users.yml` as they were. Both commands skip an entry that is neither a key nor an account, and they report it by its user and position without printing it.
 
 ### Key Source Options
 
@@ -183,42 +201,48 @@ This removes the user `jsmith` from the `ops/users.yml` file.
 
 ### The `ops/users.yml` File Structure
 
-The `users` addon maintains user information in the `ops/users.yml` file with the following structure:
+The `users` addon writes `ops/users.yml` as a plain list of users, which is the shape that `params.users_file` loads into `params.users`:
 
 ```yaml
----
-users:
-  - name: jsmith
-    shell: /bin/bash
-    ssh_keys:
-      - (( append ))
-      - ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAABAQ...
-  - name: auser
-    shell: /bin/zsh
-    ssh_keys:
-      - (( append ))
-      - ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAI...
+- name: auser
+  shell: /bin/zsh
+  ssh_keys:
+  - ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAI...
+- name: jsmith
+  shell: /bin/bash
+  sudo: false
+  ssh_keys:
+  - ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAABAQ...
 ```
 
-The `(( append ))` directive ensures that keys are appended to any existing keys if the user already exists.
+Every rewrite keeps the fields of each user that the addon does not manage, such as `sudo`, `env`, and `password`, and changes only the keys. The addon also reads an older file that holds a map with a top-level `users:` key and an `(( append ))` marker in each key list, and it rewrites that file as a list the next time it writes. We don't list `users` under `kit.features`, because the kit would then merge `ops/users.yml` as a whole manifest, and that merge fails on a list.
 
 ### Username Requirements
 
-Usernames must:
+A GitHub or GitLab account name, and the name of a `.pub` file without its extension, must:
 
 - Be between 1 and 39 characters long
+
 - Start with an alphanumeric character
+
 - Contain only alphanumeric characters and hyphens
+
 - Not have consecutive hyphens
+
 - Not start or end with a hyphen
+
+A vault username becomes the Linux account name, so it follows the Linux rule instead. It must start with a lowercase letter or an underscore, hold only lowercase letters, digits, underscores, hyphens, and dots, and be at most 32 characters long.
 
 ### SSH Key Validation
 
-The addon validates SSH keys to ensure they are in the correct format. Supported key types include:
+The release writes each key into a shell script that runs as root, so the addon checks every key, whether it comes from vault, GitHub, GitLab, or a `.pub` file. A key must read `<type> <base64> [comment]`, and its type must be one of these:
 
 - RSA (`ssh-rsa`)
-- DSA (`ssh-dss`)
-- Ed25519 (`ssh-ed25519`)
-- ECDSA (`ecdsa-sha2-nistp256`, `ecdsa-sha2-nistp384`, `ecdsa-sha2-nistp521`)
 
-Keys must include the key type, the base64-encoded key, and optionally a comment.
+- DSA (`ssh-dss`)
+
+- Ed25519 (`ssh-ed25519`, and `sk-ssh-ed25519@openssh.com` for a security key)
+
+- ECDSA (`ecdsa-sha2-nistp256`, `ecdsa-sha2-nistp384`, `ecdsa-sha2-nistp521`, and `sk-ecdsa-sha2-nistp256@openssh.com` for a security key)
+
+The addon refuses a key that holds a quote, backtick, dollar sign, backslash, semicolon, pipe, ampersand, angle bracket, or a control or non-ASCII character, because any of those could end the quoting around the key in that script. It reports a refused key by its user and position, and it never prints the key.

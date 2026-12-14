@@ -52,26 +52,11 @@ related components.
 
 - `users` - A list of users to create accounts for on the jumpbox.
 
-  This is a list of maps.
+  Each entry is a map with the account's `name`, its login `shell`, such as `/bin/bash` or `/bin/zsh`, and `ssh_keys`, the list of public keys that may log into the account. An entry can also set `sudo: false` to keep the account out of the sudoers group, because an entry without `sudo` gets sudo.
 
-  Each map represents a single user, and must contain the
-  following keys:
+  Note that this kit does not support SSH accounts that are not authenticated via SSH keys; you cannot set up password-based user authentication.
 
-  - `username` - The account name
-  - `shell` - Login shell, i.e. `/bin/bash` or `/bin/zsh`
-  - `ssh_keys` - A list of public SSH keys to authorize for
-    password-less authentication against this account.
-
-  Note that this kit does not support SSH accounts that are not
-  authenticated via SSH keys; you cannot set up password-based
-  user authentication.
-
-  You can also specify the array of users in a separate YAML file,
-  and specify the `users_file` parameter to specify the name of that
-  file, relative to the directory containing the environment file.
-  These two methods can be used together, but if doing so, ensure the
-  `users` parameter has as its first entry a `- ((append))` array
-  operator.
+- `users_file` - The path of a YAML file that holds the `users` list, relative to the root of the deployment repository, which is the directory that holds the environment files. The file holds the list itself, with no `users:` key above it and no `(( append ))` operator in it, and the kit loads it into `users`. A `users` list in the environment file replaces the file's list, even when it starts with `(( append ))`, so we set either `users` or `users_file` and not both.
 
 ## Deployment Parameters
 
@@ -278,11 +263,11 @@ The Jumpbox Genesis Kit provides flexible options for managing users.
 
 ## Defining Users in Deployment
 
-Users can be defined in two ways:
+Users can be defined in one of two ways:
 
 1. **Directly in the environment file** using the `users` parameter
+
 2. **In a separate file** using the `users_file` parameter
-3. **A combination of both** using the append operator
 
 ### Directly in Environment File
 
@@ -301,41 +286,27 @@ params:
 
 ### Using a Separate Users File
 
-1. Create a dedicated users file (e.g., `users.yml`):
+1. Create a dedicated users file, such as `ops/users.yml`, that holds the list of users itself, with no `users:` key above it:
 
 ```yaml
-users:
-  - name: jsmith
-    shell: /bin/bash
-    ssh_keys:
-      - (( append ))
-      - ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAABAQ...
-  - name: auser
-    shell: /bin/zsh
-    ssh_keys:
-      - (( append ))
-      - ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAI...
+- name: jsmith
+  shell: /bin/bash
+  ssh_keys:
+    - ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAABAQ...
+- name: auser
+  shell: /bin/zsh
+  ssh_keys:
+    - ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAI...
 ```
 
-2. Reference this file in your environment:
+2. Reference this file in your environment, by its path from the root of the deployment repository:
 
 ```yaml
 params:
-  users_file: users.yml
+  users_file: ops/users.yml
 ```
 
-### Using Both Approaches Together
-
-```yaml
-params:
-  users_file: users.yml
-  users:
-    - (( append ))
-    - name: additional_user
-      shell: /bin/bash
-      ssh_keys:
-        - ssh-rsa AAAAB3Nza...
-```
+The kit loads the file into `params.users`, and the environment file merges after it. A `users` list in the environment file therefore replaces the file's list, even when that list starts with `(( append ))`, so we keep every user in one place or the other.
 
 ## Managing Users with the `users` Addon
 
@@ -365,9 +336,11 @@ genesis my-env do users add /path/to/keys/directory/
 genesis my-env do users remove username
 ```
 
+A remove that names no user in `ops/users.yml` leaves the file as it was and says that it is unchanged.
+
 ### Adding Users Stored in Vault
 
-The addon can also add users that are kept in vault, so we don't have to name them on the command line. It reads them from the environment's users secret, which is `users` under the environment's secrets path, such as `secret/lab/mgmt/jumpbox/users` for an environment named `lab-mgmt`. That secret has one key per user, and each key holds the user's entries, one per line. An entry is either an SSH public key or a `github/<account>` or `gitlab/<account>` name, and the keys fetched for an account go to the vault username.
+The addon can also add users that are kept in vault, so we don't have to name them on the command line. It reads them from the environment's users secret, which is `users` under the environment's secrets path, such as `secret/lab/mgmt/jumpbox/users` for an environment named `lab-mgmt`. That secret has one key per user, and each key holds the user's entries, one per line. An entry is either an SSH public key or a `github/<account>` or `gitlab/<account>` name, and the keys fetched for an account go to the vault username. Each vault username becomes a Linux account name, so it must start with a lowercase letter or an underscore, hold only lowercase letters, digits, underscores, hyphens, and dots, and be at most 32 characters long. The addon skips and reports a user whose name breaks that rule.
 
 ```bash
 # Add every user stored in the environment's users secret
@@ -377,9 +350,13 @@ genesis my-env do users add
 genesis my-env do users init
 ```
 
-On an environment with the `ocfp` feature, `users init` reads the users that the `ocfp` CLI stores at `jumpbox/users` under the environment's OCFP config path, such as `secret/config/<bloc>/mgmt/jumpbox/users`. It copies them into the environment's users secret, where they replace any earlier copies of the same users and leave the other users alone. Then it adds them to `ops/users.yml` the same way a bare `users add` does. Without the `ocfp` feature there is no OCFP config to read, so `users init` stops with an error.
+On an environment with the `ocfp` feature, `users init` reads the users that the `ocfp` CLI stores at `jumpbox/users` under the environment's OCFP config path, such as `secret/config/<bloc>/mgmt/jumpbox/users`. When nothing has written that secret, `users init` stops with an error that says no users are stored in the OCFP config. Otherwise it copies the users whose names are valid into the environment's users secret, where they replace any earlier copies of the same users and leave the other users alone. Then it adds every user in the environment's users secret to `ops/users.yml`, including users that were in that secret before the copy. Without the `ocfp` feature there is no OCFP config to read, so `users init` stops with an error.
 
-A bare `users add` stops with an error when vault holds no users. It skips an entry that is neither a key nor an account, and it reports the entry by its user and position without printing it. As with any change to `ops/users.yml`, the users reach the jumpbox at the next deploy.
+Because `users init` syncs from the OCFP config, it makes the keys in `ops/users.yml` of each user it copied equal to that user's keys in the config, so a key taken out of the config leaves the file. It keeps that user's other fields, such as `sudo` and `shell`. When a `github/` or `gitlab/` account in a copied user's entries cannot be fetched, `users init` only adds to that user's keys and says so, so a failed fetch never removes access. For the users that are only in the environment's users secret, it only adds keys. It fetches and checks every key before it writes anything, so a run that cannot add any user leaves vault and `ops/users.yml` as they were.
+
+A bare `users add` and `users add <name>` only add keys, and never remove a key from `ops/users.yml`. To revoke a key that one of them added, we run `users remove <name>` and then add the user again. A bare `users add` stops with an error when vault holds no users. It skips an entry that is neither a key nor an account, and it reports the entry by its user and position without printing it.
+
+The release writes each key into a shell script that runs as root, so the addon accepts a key only in the form `<type> <base64> [comment]`, with a known key type. It refuses a key that holds a quote, backtick, dollar sign, backslash, semicolon, pipe, ampersand, angle bracket, or a control or non-ASCII character. That check applies to every key, whether it comes from vault, GitHub, GitLab, or a `.pub` file, and the addon reports a refused key by its user and position without printing it. Every rewrite of `ops/users.yml` keeps the fields of each user that the addon does not manage, such as `sudo`, `env`, and `password`.
 
 ### Key Source Options
 
@@ -388,8 +365,16 @@ A bare `users add` stops with an error when vault holds no users. It skips an en
 - **Local .pub file**: Reads from a local public key file (username derived from filename)
 - **Directory**: Processes all .pub files in a directory
 
-The `users` addon creates and maintains an `ops/users.yml` file that is automatically
-used in your deployment.
+### How `ops/users.yml` Reaches the Deployment
+
+The `users` addon writes `ops/users.yml` as a plain list of users, which is the shape `users_file` loads. The deployment uses that file only when the environment sets it as the users file:
+
+```yaml
+params:
+  users_file: ops/users.yml
+```
+
+When the environment does not set `users_file`, or sets it to a different file, the addon says so after it writes. The addon also reads an older `ops/users.yml` that holds a map with a top-level `users:` key, and it rewrites that file as a list the next time it writes. We don't list `users` under `kit.features`, because the kit would then merge `ops/users.yml` as a whole manifest, and that merge fails on a list. As with any change to `ops/users.yml`, the users reach the jumpbox at the next deploy.
 
 For more details on user management, see the [User Management documentation](docs/user-management.md).
 

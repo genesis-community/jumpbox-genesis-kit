@@ -34,28 +34,19 @@ This document provides solutions to common issues you might encounter when deplo
 - Error messages mention missing or invalid SSH keys
 
 **Solutions:**
-1. Verify the format of your `users` parameter or `users_file` content:
+1. Verify the format of your `users` parameter or `users_file` content. The `users` parameter is a list of users, and a `users_file` holds that list itself, with no `users:` key above it:
    ```yaml
-   users:
-     - name: username
-       shell: /bin/bash
-       ssh_keys:
-         - ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAABAQ...
+   - name: username
+     shell: /bin/bash
+     ssh_keys:
+       - ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAABAQ...
    ```
 
 2. Ensure SSH keys are correctly formatted and complete 
 
 3. Check for duplicate usernames in your configuration
 
-4. If using both `users_file` and `users` parameter, ensure you have the `(( append ))` operator:
-   ```yaml
-   params:
-     users_file: users.yml
-     users:
-       - (( append ))
-       - name: additional_user
-         # ...
-   ```
+4. Set either `users_file` or the `users` parameter, and not both. The environment file merges after the users file, so its `users` list replaces the file's list, even when that list starts with `(( append ))`.
 
 ### Deployment Is Locked
 
